@@ -1,5 +1,5 @@
-import { createDraft, pack, unpack, syncDraft, rebaseDraft, changedPaths } from './local-room.mjs';
-import { replacePending, createMonitor, withDeadline, isNetworkError, backupScope, saveBackup, readBackup, listBackups, removeBackup, clearAccount, localTime } from './offline.mjs';
+import { createDraft, pack, unpack, syncDraft, rebaseDraft, changedPaths } from './local-room.mjs?v=101';
+import { replacePending, createMonitor, withDeadline, isNetworkError, backupScope, saveBackup, readBackup, listBackups, removeBackup, clearAccount, localTime } from './offline.mjs?v=101';
 import { parsePlayerInput } from './player-input.mjs';
 import { advanceQueue, planQueuePlacement } from './queue.mjs';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
