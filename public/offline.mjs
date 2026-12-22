@@ -10,10 +10,10 @@ function openBackups() {
   return database;
 }
 
-async function transact(mode, work) {
+async function transact(mode, work, options) {
   const db = await openBackups();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction('copies', mode);
+    const tx = db.transaction('copies', mode, options);
     const result = work(tx.objectStore('copies'));
     tx.oncomplete = () => resolve(result?.result);
     tx.onabort = () => reject(tx.error);
@@ -64,7 +64,16 @@ export const localTime = value => value ? new Date(value).toLocaleString('zh-TW'
   timeZone:'Asia/Taipei', hourCycle:'h23', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit',
 }) : '尚無紀錄';
 
-export function createMonitor({toast, offline, restored, probe, resolveConflict}) {
+export const isNetworkError = error => ['unavailable','deadline-exceeded'].includes(error?.code);
+// The job itself cannot be cancelled. It may still settle after the deadline.
+export function withDeadline(job, ms) {
+  let timer;
+  return Promise.race([job, new Promise((_,reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error('網路沒有回應。'),{code:'deadline-exceeded'})),ms);
+  })]).finally(() => clearTimeout(timer));
+}
+
+export function createMonitor({toast, offline, restored, probe, resolveConflict, watching = () => false}) {
   const state = {online:navigator.onLine, verified:false, failed:false, pending:0, recovering:false};
   let count=0, conflict=false, syncing=false, editing=false;
   let syncedAt, backupAt, backupFailed = false, shellReady = false, probing = false, paused = false;
@@ -134,27 +143,30 @@ export function createMonitor({toast, offline, restored, probe, resolveConflict}
       grace = setTimeout(pause, observed ? 4500 : 10000);
     }
   }
-  async function check(manual = false) {
+  async function check(manual = false, idle = false) {
     if (probing || !navigator.onLine) return;
     probing = true;
     dialog.lastElementChild.disabled = true;
-    let timer;
+    const answer = () => withDeadline(probe(), idle ? 6000 : 7000);
     try {
-      await Promise.race([probe(), new Promise((_,reject) => { timer = setTimeout(reject,7000); })]);
+      // One slow answer is not an outage, so an idle check asks twice.
+      await (idle ? answer().catch(error => {
+        if (error?.code === 'permission-denied') throw error;
+        return answer();
+      }) : answer());
       if (manual && !paused && !state.failed) toast('已確認雲端連線。');
       if (manual) state.failed = false;
       confirm();
     } catch (error) {
       if (error?.code === 'permission-denied') fail(error);
-      else { disconnected(); pause(); }
+      else if (!idle || !document.hidden) { disconnected(); pause(); }
     } finally {
-      clearTimeout(timer);
       probing = false;
       dialog.lastElementChild.disabled = false;
     }
   }
   function fail(error) {
-    if (['unavailable','deadline-exceeded'].includes(error?.code)) { disconnected(); return; }
+    if (isNetworkError(error)) { disconnected(); return; }
     clearTimeout(grace); grace=undefined;
     state.failed = true;
     render();
@@ -169,7 +181,7 @@ export function createMonitor({toast, offline, restored, probe, resolveConflict}
       if (state.pending === 1) syncedAt = Date.now();
       return result;
     } catch (error) {
-      if (error?.code) fail(error);
+      if (error?.code && !paused) fail(error);
       throw error;
     } finally {
       state.pending--;
@@ -180,8 +192,9 @@ export function createMonitor({toast, offline, restored, probe, resolveConflict}
   window.addEventListener('offline',disconnected);
   window.addEventListener('online',() => { state.online = true; render(); check(); });
   document.addEventListener('visibilitychange',() => { if (!document.hidden && paused) check(); });
+  setInterval(() => { if (!paused && !document.hidden && watching()) check(false,true); }, 30000);
   window.addEventListener('beforeunload', event => {
-    if (state.pending) { event.preventDefault(); event.returnValue = ''; }
+    if (state.pending && !paused) { event.preventDefault(); event.returnValue = ''; }
   });
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js', {updateViaCache:'none'}).then(() => navigator.serviceWorker.ready)
@@ -192,12 +205,14 @@ export function createMonitor({toast, offline, restored, probe, resolveConflict}
     write, fail, confirm, disconnected, check, pause,
     draft(n,blocked,busy=false){editing=true;count=n;conflict=blocked;syncing=busy;render();},
     get paused() { return paused; },
+    get observed() { return observed; },
     backup(at) { backupAt = at; backupFailed = false; render(); },
     backupError() { if (!backupFailed) toast('無法儲存本機備份，請確認瀏覽器空間。','error'); backupFailed = true; render(); },
   };
 }
 
 // Compare the last draft token inside the same IDB transaction as the write.
+// archive: true keeps the current draft, a record keeps that record instead.
 export async function replacePending(key, expected, value, archive=false) {
   let stale = false;
   await transact('readwrite', store=>{
@@ -205,7 +220,7 @@ export async function replacePending(key, expected, value, archive=false) {
     read.onsuccess = ()=>{
       const row = read.result || {key};
       if (row.pending?.value.id !== expected) { stale=true; return; }
-      if (archive) row.archives = [...(row.archives||[]),row.pending];
+      if (archive) row.archives = [...(row.archives||[]),archive === true ? row.pending : archive];
       if (value) row.pending = {at:Date.now(),value};
       else {
         if (!archive && row.pending) {
@@ -222,6 +237,6 @@ export async function replacePending(key, expected, value, archive=false) {
       }
       store.put(row,key);
     };
-  });
+  }, {durability:'strict'});
   if (stale) throw new Error('另一個分頁已修改排點，請重新整理。');
 }

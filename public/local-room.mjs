@@ -61,23 +61,65 @@ export function createDraft({initial, Timestamp, persist, changed}) {
     tail = job.catch(()=>{});
     return job;
   }
-  return {run,get value(){return draft;}, async freeze(){locked=true;await tail;return draft;},resume(){locked=false;}};
+  return {run,get value(){return draft;}, async freeze(){locked=true;await tail;return draft;},replace(next){draft=next;},resume(){locked=false;}};
 }
-export async function syncDraft(tx, draft, reference, Timestamp, now) {
+export function changedPaths({base,work,root}) {
+  return [...new Set([...Object.keys(base),...Object.keys(work)])].filter(p=>p!==root&&!equal(base[p],work[p]));
+}
+// Put a conflicting draft on top of the cloud version it replaces, so syncDraft can commit it.
+// The local version wins. Payments and matches that only the cloud has are kept, except for
+// players missing from the local roster and matches still running on the local board.
+export function rebaseDraft(draft, cloud) {
+  const {root} = draft, local = draft.work[root], remote = cloud[root];
+  if (!remote || (local.session?.id||null)!==(remote.session?.id||null))
+    throw new Error('雲端的場次已結束或切換，無法用本機版本覆蓋。請下載本機紀錄並改用雲端。');
+  const session = remote.session?.id;
+  const base = {...cloud}, work = {};
+  const running = new Set(Object.values(local.courts||{}).map(court=>court.match?.matchId));
+  for (const path of new Set([...Object.keys(cloud),...Object.keys(draft.work)])) {
+    if (path===root) continue;
+    const [,,collection,id] = path.split('/');
+    const mine = draft.work[path];
+    if (collection==='memberDetails' && !Object.hasOwn(local.players,id)) continue;
+    if (mine) {
+      work[path] = mine;
+      // Bindings and unedited matches of other sessions were not read again.
+      if (!cloud[path] && equal(mine,draft.base[path]) && (collection==='slots' || collection==='matchHistory' && mine.session!==session)) base[path] = mine;
+    } else if (!draft.base[path] && !(collection==='matchHistory' && running.has(id))) work[path] = cloud[path];
+  }
+  const room = {...local};
+  for (const key of ['owner','joinCode','session','sessionsReady','lastUsedAt','offlineCommit','historyRevision']) {
+    if (Object.hasOwn(remote,key)) room[key] = remote[key];
+    else delete room[key];
+  }
+  const next = {...draft,base,work,id:crypto.randomUUID()};
+  if (changedPaths(next).some(p=>p.startsWith(root+'/matchHistory/'))) room.historyRevision = (remote.historyRevision||0)+1;
+  if (session) {
+    room.historyCounts = {};
+    for (const [path,match] of Object.entries(work)) {
+      if (!path.startsWith(root+'/matchHistory/') || match.session!==session) continue;
+      for (const id of new Set(match.players.filter(Boolean).map(p=>p.id))) room.historyCounts[id] = (room.historyCounts[id]||0)+1;
+    }
+  }
+  work[root] = room;
+  return next;
+}
+export async function syncDraft(tx, draft, reference, Timestamp, now, removed) {
   const {base,work,root,id} = draft;
   const cloud = pack((await tx.get(reference(root))).data());
   if (cloud && cloud.offlineCommit === id) return;
   const conflict = () => {throw Object.assign(new Error('雲端資料已有變更，已保留本機排點，尚未覆蓋雲端。'),{code:'conflict'});};
   const strip = ({lastUsedAt,...rest})=>rest;
   if (!cloud || !equal(strip(cloud),strip(base[root]))) conflict();
-  const paths = [...new Set([...Object.keys(base),...Object.keys(work)])].filter(p=>p!==root&&!equal(base[p],work[p]));
+  const paths = changedPaths(draft);
   for (const path of paths) {
     if (!path.startsWith(root+'/') || !['memberDetails','matchHistory'].includes(path.split('/')[2])) conflict();
     if (!equal(pack((await tx.get(reference(path))).data()),base[path])) conflict();
   }
   const changes = Object.fromEntries(Object.entries(work[root]).filter(([k,v])=>!equal(base[root][k],v)));
   if ('historyRevision' in changes) changes.historyRevision = (cloud.historyRevision || 0)+1;
-  tx.update(reference(root),{...unpack(changes,Timestamp),lastUsedAt:now,offlineCommit:id});
+  const dropped = Object.fromEntries(Object.keys(base[root]).filter(k=>!Object.hasOwn(work[root],k)).map(k=>[k,removed]));
+  tx.update(reference(root),{...unpack(changes,Timestamp),...dropped,lastUsedAt:now,offlineCommit:id});
   for (const path of paths) {
     if (work[path]) tx.set(reference(path),unpack(work[path],Timestamp));
     else tx.delete(reference(path));

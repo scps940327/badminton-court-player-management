@@ -1,10 +1,10 @@
-import { createDraft, pack, unpack, syncDraft } from './local-room.mjs';
-import { replacePending, createMonitor, backupScope, saveBackup, readBackup, listBackups, removeBackup, clearAccount, localTime } from './offline.mjs';
+import { createDraft, pack, unpack, syncDraft, rebaseDraft, changedPaths } from './local-room.mjs';
+import { replacePending, createMonitor, withDeadline, isNetworkError, backupScope, saveBackup, readBackup, listBackups, removeBackup, clearAccount, localTime } from './offline.mjs';
 import { parsePlayerInput } from './player-input.mjs';
 import { advanceQueue, planQueuePlacement } from './queue.mjs';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, connectAuthEmulator, onAuthStateChanged, signInAnonymously, signInWithCustomToken, signOut } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
-import { getFirestore, connectFirestoreEmulator, waitForPendingWrites, Timestamp, collection, doc, getDoc, getDocFromServer, getDocsFromServer, limit, onSnapshot, orderBy, query, where, runTransaction as firebaseTransaction, serverTimestamp as cloudTime, setDoc as firebaseSet, updateDoc as firebaseUpdate, deleteDoc as firebaseDelete, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
+import { getFirestore, connectFirestoreEmulator, waitForPendingWrites, Timestamp, collection, doc, getDoc, getDocFromServer, getDocsFromServer, limit, onSnapshot, orderBy, query, where, runTransaction as firebaseTransaction, serverTimestamp as cloudTime, setDoc as firebaseSet, deleteDoc as firebaseDelete, deleteField } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
 import { firebaseConfig, useEmulators } from './config.mjs';
 import { checkinReport, csvBytes, excelBlob, downloadReport, printReport } from './checkin-export.mjs?v=100';
 import { priorityForPlayer, summarizeMatches, chooseDoubles } from './auto-pairing.mjs';
@@ -63,6 +63,7 @@ function toast(message, kind = 'success') {
 function toastError(error) {
   toast(error?.code === 'permission-denied'
     ? '資料存取遭拒。請確認房間已開放，且 Firebase 已部署專案的權限規則。'
+    : isNetworkError(error) ? '網路沒有回應，請確認連線後再試。'
     : error?.message || String(error), 'error');
 }
 
@@ -177,7 +178,9 @@ document.body.append(offlinePage);
 
 const connection = createMonitor({
   toast, offline: () => { opening=openOffline().catch(toastError); }, restored: reconnect, resolveConflict:showConflict,
+  watching: () => !member && hostMounted && !localBoard,
   probe: async () => {
+    await auth.authStateReady();
     if (!auth.currentUser) await signInAnonymously(auth);
     await getDocFromServer(hostRoomReference(auth.currentUser.uid, '_connection'));
   },
@@ -187,22 +190,37 @@ const tracked = operation => (...args) => connection.write(() => operation(...ar
 let localBoard, hostMounted = false, opening, syncing = false, conflict = false;
 const watchers = new Set();
 const serverTimestamp = () => localBoard ? Timestamp.now() : cloudTime();
+// Never hold the board on a silent network. The abandoned request stays counted as pending until
+// it settles, so reconnect waits for it and syncDraft compares the cloud with the local baseline.
+async function bounded(job) {
+  if (member || !roomId) return job;
+  try { return await withDeadline(job,8000); }
+  catch(error) {
+    if (!isNetworkError(error)) throw error;
+    connection.pause();
+    await opening;
+    throw new Error(localBoard ? '網路沒有回應，已切換為本機排點。請先確認剛才的操作是否生效，再重試。'
+      : '網路沒有回應，請確認剛才的操作是否生效後再試。');
+  }
+}
 async function runTransaction(db,work) {
   if (connection.paused) await opening;
   if (localBoard) return localBoard.run(work);
-  return connection.write(()=>firebaseTransaction(db,async tx=>{
+  const online=()=>{ if (connection.paused) throw new Error('切換至本機排點，請重試剛才的操作。'); };
+  return bounded(connection.write(()=>firebaseTransaction(db,async tx=>{
+    online();
     const result=await work(tx);
-    if (connection.paused) throw new Error('切換至本機排點，請重試剛才的操作。');
+    online();
     return result;
-  }));
+  })));
 }
 async function setDoc(...args) {
   if (connection.paused) await opening;
   return localBoard ? localBoard.run(tx=>tx.set(...args)) : tracked(firebaseSet)(...args);
 }
-async function updateDoc(...args) {
-  if (connection.paused) await opening;
-  return localBoard ? localBoard.run(tx=>tx.update(...args)) : tracked(firebaseUpdate)(...args);
+// A queued update would land late whatever happened since. A transaction is dropped or refused.
+function updateDoc(ref,fields) {
+  return runTransaction(store,async tx=>{ await tx.get(ref); tx.update(ref,fields); });
 }
 const deleteDoc = tracked(firebaseDelete);
 const docsByPath = snapshot=>Object.fromEntries(snapshot.docs.map(d=>[d.ref.path,pack(d.data())]));
@@ -268,7 +286,7 @@ async function reconnect() {
       if (draft.count) {
         connection.draft(draft.count,false,true);
         await firebaseTransaction(store,async tx=>{
-          await syncDraft(tx,draft,path=>doc(store,path),Timestamp,cloudTime());
+          await syncDraft(tx,draft,path=>doc(store,path),Timestamp,cloudTime(),deleteField());
           if (!navigator.onLine) throw new Error('連線中斷');
         },{maxAttempts:2});
         await replacePending(backupKey,draft.id,null);
@@ -285,11 +303,40 @@ async function reconnect() {
     else toast('同步未完成，修改已留在本機。請稍後重試。','error');
   }
 }
+// The room is read first, so any later change to it makes syncDraft report a conflict.
+async function readCloud(draft) {
+  const room=doc(store,draft.root);
+  const data=(await getDocFromServer(room)).data();
+  const cloud={[draft.root]:pack(data)};
+  const session=data?.session?.id;
+  for (const snapshot of await Promise.all([getDocsFromServer(collection(room,'memberDetails')),
+    ...(session ? [getDocsFromServer(query(collection(room,'matchHistory'),where('session','==',session)))] : [])]))
+    Object.assign(cloud,docsByPath(snapshot));
+  const others=changedPaths(draft).filter(path=>path.startsWith(draft.root+'/matchHistory/') && !cloud[path]);
+  for (const entry of await Promise.all(others.map(path=>getDocFromServer(doc(store,path)))))
+    if (entry.exists()) cloud[entry.ref.path]=pack(entry.data());
+  return cloud;
+}
+async function overwriteCloud(box) {
+  const draft=await localBoard.freeze();
+  try {
+    const cloud=await withDeadline(readCloud(draft),15000);
+    const next=rebaseDraft(draft,cloud);
+    if (!confirm('確定用本機版本覆蓋雲端？其他裝置在這段期間的修改會被取代。雲端目前的版本會先封存在這台裝置。')) return;
+    await replacePending(backupKey,draft.id,next,{at:Date.now(),value:{root:draft.root,work:cloud,count:0,cloud:true}});
+    localBoard.replace(next);
+  } finally { localBoard.resume(); }
+  conflict=false;
+  connection.draft(localBoard.value.count,false);
+  box.close();
+  await reconnect();
+}
 function showConflict() {
   const box = dismissibleDialog();
   box.append(dialogHeading('雲端與本機排點不同',box),
-    element('p','兩份資料都已保留。可以繼續在這台裝置排點，或下載本機紀錄後改用雲端。下載檔包含球員與收費資料，請妥善保管。'),
+    element('p','兩份資料都已保留。可以繼續在這台裝置排點、用本機版本覆蓋雲端，或下載本機紀錄後改用雲端。下載檔包含球員與收費資料，請妥善保管。'),
     button('繼續本機排點',()=>box.close()),
+    button('用本機版本覆蓋雲端',()=>overwriteCloud(box),true),
     button('下載本機紀錄並改用雲端',async()=>{
       if (!confirm('確定切換至雲端？本機修改會封存，不再自動同步。')) return;
       const draft=await localBoard.freeze();
@@ -1554,7 +1601,7 @@ async function prepareSessions(room) {
 async function startSession(room, id) {
   requireSessionNetwork();
   const target = doc(room, 'sessions', id);
-  const stale = (await getDocsFromServer(collection(room, 'memberDetails'))).docs.map(entry => entry.id);
+  const stale = (await bounded(getDocsFromServer(collection(room, 'memberDetails')))).docs.map(entry => entry.id);
   await runTransaction(store, async tx => {
     const [data, session] = (await Promise.all([tx.get(room), tx.get(target)])).map(entry => entry.data());
     if (!data.sessionsReady) throw new Error('正在整理舊紀錄，請稍後再試。');
@@ -2115,8 +2162,6 @@ function hostView(room, user, delegated) {
     const now = Date.now();
     if (!force && now - lastRoomActivity < 5 * 60 * 1000) return;
     lastRoomActivity = now;
-    const batch = writeBatch(store);
-    batch.update(room, { lastUsedAt: serverTimestamp() });
     const reference = {
       roomId: room.id,
       name: roomName(room.id, current),
@@ -2124,10 +2169,12 @@ function hostView(room, user, delegated) {
       lastUsedAt: serverTimestamp(),
       ...(hostCode ? { hostCode } : {}),
     };
-    batch.set(hostRoomReference(user.uid, room.id), reference, { merge: true });
-    connection.write(() => batch.commit()).catch(error => {
+    runTransaction(store, async tx => {
+      tx.update(room, { lastUsedAt: serverTimestamp() });
+      tx.set(hostRoomReference(user.uid, room.id), reference, { merge: true });
+    }).catch(error => {
       lastRoomActivity = 0;
-      toastError(error);
+      if (!connection.paused) toastError(error);
     });
   }
   const roomInteraction = () => recordRoomActivity();
@@ -2252,7 +2299,7 @@ function hostView(room, user, delegated) {
         const now = Date.now();
         const today = new Date(now + 8 * 3600000).toISOString().slice(0, 10);
         const dayStart = Date.parse(today + 'T00:00:00+08:00');
-        const baseline = localBoard ? localSnapshot(room.path).data() : (await getDocFromServer(room)).data();
+        const baseline = localBoard ? localSnapshot(room.path).data() : (await bounded(getDocFromServer(room))).data();
         if (!allQueueIds(baseline).includes(id)) return;
         const session = baseline.session;
         const since = session?.openedAt?.toMillis() ?? dayStart;
@@ -2263,10 +2310,10 @@ function hostView(room, user, delegated) {
           throw new Error('備戰區可選球員不足四位。');
         }
         const [historySnapshot, memberSnapshot] = localBoard ?
-          [localSnapshot(room.path+'/matchHistory'),localSnapshot(room.path+'/memberDetails')] : await Promise.all([
+          [localSnapshot(room.path+'/matchHistory'),localSnapshot(room.path+'/memberDetails')] : await bounded(Promise.all([
           getDocsFromServer(query(collection(room, 'matchHistory'), where('session', '==', session?.id ?? ''))),
           getDocsFromServer(collection(room, 'memberDetails')),
-        ]);
+        ]));
         const records = historySnapshot.docs.map(record => record.data()).filter(r => session && r.session === session.id);
         const memberDetails = new Map(memberSnapshot.docs.map(record => [record.id, record.data()]));
         const firstGame = records.reduce((first, record) => Math.min(first, record.startedAt.toMillis()), now);
@@ -2447,7 +2494,7 @@ function hostView(room, user, delegated) {
     strength.step = '1';
     strength.value = details?.strength ?? '';
     const privateRef = doc(room, 'memberDetails', id);
-    const privateDetails = (localBoard ? localSnapshot(privateRef.path) : await getDoc(privateRef)).data();
+    const privateDetails = (localBoard ? localSnapshot(privateRef.path) : await bounded(getDoc(privateRef))).data();
     const session = current.session?.id;
     const paymentMethod = paymentChoices(privateDetails?.paymentMethod);
     paymentMethod.group.setAttribute('role', 'group');
@@ -4082,10 +4129,33 @@ function returnToEntry() {
   location.search = '?entry=1';
 }
 
+// Auth can wait 30 seconds for a silent network before it reports the saved user. Open the saved
+// board without it. A reload that follows a sync just saw the network, so it gets more time.
+const hostUserKey = 'badminton.hostUser';
+let authReported = false;
+if (!member && roomId && !lineCallback) setTimeout(async () => {
+  const uid = authReported ? backupUser?.uid : localStorage.getItem(hostUserKey);
+  if (!uid || connection.observed) return;
+  const key = backupScope(uid,false,roomId);
+  const copy = await readBackup(key).catch(()=>null);
+  if (!copy?.room?.value.raw && !copy?.pending || connection.observed || connection.paused) return;
+  if (backupUser ? backupUser.uid !== uid : authReported) return;
+  backupUser ||= { uid, getIdTokenResult: async () => ({ claims: {} }) };
+  backupKey = key;
+  connection.pause();
+}, sessionStorage.getItem('yongzhi.reconnected') ? 15000 : 5000);
+
 let completingLineLogin = false;
 onAuthStateChanged(auth, async user => {
   if (signingOut) return;
+  authReported = true;
+  if (user && !member) localStorage.setItem(hostUserKey, user.uid);
   if (backupUser && user?.uid!==backupUser.uid) { location.reload(); return; }
+  if (backupUser && connection.paused) {
+    backupUser = user;
+    connection.check();
+    return;
+  }
   clearSubscriptions();
   if (lineCallback) {
     if (completingLineLogin) return;
