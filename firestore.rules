@@ -1,0 +1,142 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    match /accounts/{uid}/hostRooms/{roomId} {
+      function targetRoom() {
+        return getAfter(/databases/$(database)/documents/rooms/$(roomId)).data;
+      }
+      function canManage() {
+        return !targetRoom().get('purging', false) && (targetRoom().owner == uid
+          || exists(/databases/$(database)/documents/rooms/$(roomId)/hosts/$(uid)));
+      }
+      allow get, list, delete: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid && canManage()
+        && request.resource.data.keys().hasOnly(['roomId', 'name', 'joinCode', 'lastUsedAt', 'hostCode'])
+        && request.resource.data.roomId == roomId
+        && request.resource.data.name is string
+        && request.resource.data.joinCode == targetRoom().get('joinCode', '')
+        && request.resource.data.lastUsedAt == request.time
+        && (!('hostCode' in request.resource.data)
+          || request.resource.data.hostCode.matches('[a-f0-9]{32}')
+            && get(/databases/$(database)/documents/hostCodes/$(request.resource.data.hostCode)).data.room == roomId);
+    }
+    match /hostCodes/{code} {
+      allow get: if signedIn();
+      allow create: if signedIn()
+        && code.matches('[a-f0-9]{32}')
+        && request.resource.data.keys().hasOnly(['room'])
+        && !getAfter(/databases/$(database)/documents/rooms/$(request.resource.data.room)).data.get('purging', false)
+        && getAfter(/databases/$(database)/documents/rooms/$(request.resource.data.room)).data.owner == request.auth.uid;
+    }
+    match /joinCodes/{code} {
+      function namedRoom() {
+        return getAfter(/databases/$(database)/documents/rooms/$(request.resource.data.room)).data;
+      }
+
+      allow get: if signedIn() && code.matches('[2-9A-HJ-NP-Z]{8}');
+      allow create: if signedIn()
+        && code.matches('[2-9A-HJ-NP-Z]{8}')
+        && request.resource.data.keys().hasOnly(['room'])
+        && !namedRoom().get('purging', false)
+        && namedRoom().joinCode == code
+        && (namedRoom().owner == request.auth.uid
+          || exists(/databases/$(database)/documents/rooms/$(request.resource.data.room)/hosts/$(request.auth.uid)));
+    }
+    match /rooms/{roomId} {
+      function room() {
+        return get(/databases/$(database)/documents/rooms/$(roomId)).data;
+      }
+      function host() {
+        return signedIn() && !room().get('purging', false) && (room().owner == request.auth.uid
+          || exists(/databases/$(database)/documents/rooms/$(roomId)/hosts/$(request.auth.uid)));
+      }
+      function openRoom() { return signedIn() && !room().get('purging', false) && room().open == true; }
+      allow get: if signedIn() && !resource.data.get('purging', false) && (resource.data.open || host());
+      allow create: if signedIn() && request.resource.data.owner == request.auth.uid
+        && !('purging' in request.resource.data)
+        && (!('lastUsedAt' in request.resource.data) || request.resource.data.lastUsedAt == request.time);
+      allow update: if host() && request.resource.data.owner == resource.data.owner
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['purging'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastUsedAt'])
+          || request.resource.data.lastUsedAt == request.time)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['joinCode'])
+          || !('joinCode' in resource.data)
+            && request.resource.data.joinCode.matches('[2-9A-HJ-NP-Z]{8}')
+            && getAfter(/databases/$(database)/documents/joinCodes/$(request.resource.data.joinCode)).data.room == roomId)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['courts'])
+          || request.resource.data.get('courts', {'first': {}}).size() <= 10
+          || request.resource.data.get('courts', {'first': {}}).size() <= resource.data.get('courts', {'first': {}}).size())
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['queueCount', 'queueOrder', 'courts'])
+          || request.resource.data.get('queueCount', 2) is int
+            && request.resource.data.get('queueCount', 2) >= 0
+            && (request.resource.data.get('queueCount', 2) <= 12
+              || request.resource.data.get('queueCount', 2) <= resource.data.get('queueCount', 2))
+            && (request.resource.data.get('queueCount', 2) <= request.resource.data.get('courts', {'first': {}}).size() + 2
+              || request.resource.data.get('queueCount', 2) <= resource.data.get('queueCount', 2)
+              || request.resource.data.get('queueCount', 2) <= resource.data.get('queueCount', 2)
+                + request.resource.data.get('courts', {'first': {}}).size() - resource.data.get('courts', {'first': {}}).size())
+            && (!('queueOrder' in request.resource.data)
+              || request.resource.data.queueOrder is list
+                && request.resource.data.queueOrder.size() == request.resource.data.get('queueCount', 2)
+                && request.resource.data.queueOrder.toSet().size() == request.resource.data.queueOrder.size()));
+
+      match /hosts/{uid} {
+        allow get: if signedIn() && request.auth.uid == uid;
+        allow create, update: if signedIn() && request.auth.uid == uid && !room().get('purging', false)
+          && request.resource.data.keys().hasOnly(['code', 'uid'])
+          && request.resource.data.uid == uid
+          && request.resource.data.code.matches('[a-f0-9]{32}')
+          && get(/databases/$(database)/documents/hostCodes/$(request.resource.data.code)).data.room == roomId;
+      }
+
+      match /claims/{uid} {
+        function validClaim() {
+          return openRoom() && request.auth.uid == uid
+            && request.resource.data.keys().hasOnly(['player'])
+            && request.resource.data.player in room().players
+            && getAfter(/databases/$(database)/documents/rooms/$(roomId)/slots/$(request.resource.data.player)).data.uid == uid;
+        }
+        allow delete: if host();
+        allow get: if host() || openRoom() && request.auth.uid == uid;
+        allow create: if validClaim();
+        allow update: if validClaim()
+          && request.resource.data.player != resource.data.player
+          && !(resource.data.player in room().get('activePlayers', []))
+          && !existsAfter(/databases/$(database)/documents/rooms/$(roomId)/slots/$(resource.data.player));
+      }
+      match /slots/{player} {
+        allow delete: if host() || openRoom() && resource.data.uid == request.auth.uid
+          && getAfter(/databases/$(database)/documents/rooms/$(roomId)/claims/$(request.auth.uid)).data.player != player;
+        allow get, list: if host() || openRoom();
+        allow create: if openRoom() && player in room().players
+          && request.resource.data.keys().hasOnly(['uid'])
+          && request.resource.data.uid == request.auth.uid
+          && getAfter(/databases/$(database)/documents/rooms/$(roomId)/claims/$(request.auth.uid)).data.player == player;
+      }
+      function claimedPlayer() {
+        return get(/databases/$(database)/documents/rooms/$(roomId)/claims/$(request.auth.uid)).data.player;
+      }
+
+      match /memberDetails/{player} {
+        allow list: if host();
+        allow get: if host() || openRoom() && claimedPlayer() == player;
+        allow write: if host();
+      }
+
+      match /matchHistory/{matchId} {
+        allow get, list: if host() || openRoom() && claimedPlayer() in resource.data.filterKeys;
+        allow create, update, delete: if host()
+          && getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.historyRevision
+            == room().get('historyRevision', 0) + 1;
+      }
+      match /alerts/{uid} {
+        allow get: if host() || openRoom() && request.auth.uid == uid;
+        allow write: if host();
+        allow update: if openRoom() && request.auth.uid == uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seen'])
+          && request.resource.data.seen == true;
+      }
+    }
+  }
+}

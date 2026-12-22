@@ -1,0 +1,7 @@
+{
+  "projects": {
+    "default": "badminton-player-stg",
+    "staging": "badminton-player-stg",
+    "prod": "badminton-player-management"
+  }
+}

@@ -1,0 +1,29 @@
+# Production: npx wrangler deploy
+# Staging:    npx wrangler deploy --env staging
+# Vars and triggers are not inherited by [env.*], so each environment lists its own.
+name = "yongzhi-line-login"
+main = "worker.mjs"
+compatibility_date = "2026-12-18"
+
+[vars]
+FIREBASE_PROJECT_ID = "badminton-player-management"
+SITE_ORIGIN = "https://badminton-player-management.web.app"
+LINE_CALLBACK_URL = "https://badminton-player-management.web.app/?lineLogin=1"
+RETENTION_ENABLED = "false"
+LINE_CHANNEL_ID = "2013290875"
+
+[triggers]
+crons = ["0 * * * *"]
+
+[env.staging]
+name = "yongzhi-line-login-staging"
+
+[env.staging.vars]
+FIREBASE_PROJECT_ID = "badminton-player-stg"
+SITE_ORIGIN = "https://badminton-player-stg.web.app"
+LINE_CALLBACK_URL = "https://badminton-player-stg.web.app/?lineLogin=1"
+RETENTION_ENABLED = "false"
+LINE_CHANNEL_ID = "2013290875"
+
+[env.staging.triggers]
+crons = ["0 * * * *"]

@@ -1,0 +1,8 @@
+node_modules/
+.firebase/
+.wrangler/
+.dev.vars
+.env
+.env.*
+*-debug.log
+.DS_Store

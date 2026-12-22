@@ -1,0 +1,13 @@
+{
+  "name": "badminton-court-management",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test",
+    "emulators": "docker compose up --build",
+    "deploy:staging": "npx firebase-tools deploy --only firestore,hosting --project staging",
+    "deploy:prod": "npx firebase-tools deploy --only firestore,hosting --project prod",
+    "worker:staging": "cd worker && npx wrangler deploy --env staging",
+    "worker:prod": "cd worker && npx wrangler deploy"
+  }
+}
