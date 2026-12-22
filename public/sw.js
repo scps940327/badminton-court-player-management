@@ -1,9 +1,9 @@
 // Only cache the static application. No OAuth responses, API traffic or room URLs.
-const version = 'yongzhi-shell-99';
+const version = 'yongzhi-shell-100';
 const shell = [
-  '/index.html', '/style.css?v=98', '/app.mjs?v=97', '/offline.mjs', '/local-room.mjs', '/logo.png',
+  '/index.html', '/style.css?v=99', '/app.mjs?v=98', '/offline.mjs', '/local-room.mjs', '/logo.png',
   '/config.mjs', '/line-config.mjs', '/line-login.mjs', '/player-input.mjs',
-  '/queue.mjs', '/auto-pairing.mjs', '/checkin-export.mjs?v=91', '/vendor/qrcode-generator-2.0.4.mjs',
+  '/queue.mjs', '/sessions.mjs', '/auto-pairing.mjs', '/checkin-export.mjs?v=100', '/vendor/qrcode-generator-2.0.4.mjs',
   ...['app','auth','firestore'].map(name => 'https://www.gstatic.com/firebasejs/13.4.0/firebase-' + name + '.js'),
 ];
 const assets = new Set(shell.map(path => new URL(path, self.location.origin).href));

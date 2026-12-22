@@ -130,6 +130,11 @@ service cloud.firestore {
           && getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.historyRevision
             == room().get('historyRevision', 0) + 1;
       }
+      // Schedules and archived rosters include payments, so members never read them.
+      match /sessions/{sessionId} {
+        allow read, create, update: if host();
+        allow delete: if host() && resource.data.status == 'planned';
+      }
       match /alerts/{uid} {
         allow get: if host() || openRoom() && request.auth.uid == uid;
         allow write: if host();

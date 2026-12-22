@@ -69,7 +69,7 @@ test('retention removes expired room and all known nested data, codes and host r
   const db = new MemoryFirestore();
   db.put('rooms/expired', { owner: str('owner'), lastUsedAt: timestamp(now - RETENTION_MS) });
   db.put('rooms/fresh', { owner: str('owner'), lastUsedAt: timestamp(now) });
-  for (const collection of ['claims', 'slots', 'alerts', 'memberDetails', 'matchHistory']) db.put(`rooms/expired/${collection}/entry`, { value: str('hello') });
+  for (const collection of ['claims', 'slots', 'alerts', 'memberDetails', 'matchHistory', 'sessions']) db.put(`rooms/expired/${collection}/entry`, { value: str('hello') });
   db.put('rooms/expired/hosts/other', { uid: str('other') });
   db.put('accounts/owner/hostRooms/expired', { roomId: str('expired') });
   db.put('accounts/other/hostRooms/expired', { roomId: str('expired') });

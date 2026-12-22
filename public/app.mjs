@@ -6,8 +6,9 @@ import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebas
 import { getAuth, connectAuthEmulator, onAuthStateChanged, signInAnonymously, signInWithCustomToken, signOut } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getFirestore, connectFirestoreEmulator, waitForPendingWrites, Timestamp, collection, doc, getDoc, getDocFromServer, getDocsFromServer, limit, onSnapshot, orderBy, query, where, runTransaction as firebaseTransaction, serverTimestamp as cloudTime, setDoc as firebaseSet, updateDoc as firebaseUpdate, deleteDoc as firebaseDelete, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
 import { firebaseConfig, useEmulators } from './config.mjs';
-import { checkinReport, csvBytes, excelBlob, downloadReport, printReport } from './checkin-export.mjs?v=91';
+import { checkinReport, csvBytes, excelBlob, downloadReport, printReport } from './checkin-export.mjs?v=100';
 import { priorityForPlayer, summarizeMatches, chooseDoubles } from './auto-pairing.mjs';
+import { taipeiDay, toDateInput, fromDateInput, sessionLabel, weeklyDates, boardDetails, privateDetails, archiveRoster, legacySessions } from './sessions.mjs';
 import { lineConfig } from './line-config.mjs';
 import { lineEnabled, lineCallback, isLineAccount, pendingLineSession, beginLineLogin, exchangeLineLogin, finishLineSession } from './line-login.mjs';
 
@@ -161,8 +162,8 @@ function orderedCheckin(data) {
   return [...ordered, ...names.map(([id]) => id).filter(id => ids.has(id))];
 }
 
-function downloadCheckin(format, name, rows) {
-  const { title, filename, exportedAt } = checkinReport(name);
+function downloadCheckin(format, name, rows, heldAt) {
+  const { title, filename, exportedAt } = checkinReport(name, new Date(), heldAt);
   if (format === 'pdf') printReport(title, rows, filename, exportedAt);
   else if (format === 'xlsx') downloadReport(excelBlob(rows, title, exportedAt), filename + '.xlsx');
   else downloadReport(csvBytes([[title, '', '', '', ''], [exportedAt, '', '', '', ''], ...rows]), filename + '.csv', 'text/csv;charset=utf-8');
@@ -785,6 +786,8 @@ function roomEntry(user) {
         court: '1 號場',
         players: { p1: '球員 A', p2: '球員 B', p3: '球員 C', p4: '球員 D' },
         historyCounts: {},
+        session: null,
+        sessionsReady: true,
         match: null,
       });
       tx.set(alias, { room: room.id });
@@ -1104,13 +1107,14 @@ function historyPlayerIds(players) {
   return new Set(players.filter(Boolean).map(player => player.id));
 }
 
-function updateHistoryCounts(tx, room, data, previous, next) {
+function updateHistoryCounts(tx, room, data, previous, next, session) {
   const before = historyPlayerIds(previous);
   const after = historyPlayerIds(next);
   const removed = [...before].filter(id => !after.has(id));
   const added = [...after].filter(id => !before.has(id));
   const changes = { historyRevision: (data.historyRevision ?? 0) + 1 };
-  if (data.historyCounts) {
+  // Game counts on the board belong to the live session only.
+  if (data.historyCounts && session && session === data.session?.id) {
     const counts = { ...data.historyCounts };
     for (const id of removed) {
       if (counts[id] > 1) counts[id]--;
@@ -1125,8 +1129,8 @@ function updateHistoryCounts(tx, room, data, previous, next) {
 async function initializeHistoryCounts(room) {
   for (let attempt = 0; attempt < 4; attempt++) {
     const baseline = localBoard ? localSnapshot(room.path).data() : (await getDocFromServer(room)).data();
-    if (baseline.historyCounts) return;
-    const records = await getDocsFromServer(collection(room, 'matchHistory'));
+    if (baseline.historyCounts || !baseline.session) return;
+    const records = await getDocsFromServer(query(collection(room, 'matchHistory'), where('session', '==', baseline.session.id)));
     const counts = {};
     for (const record of records.docs) {
       for (const id of historyPlayerIds(record.data().players)) counts[id] = (counts[id] ?? 0) + 1;
@@ -1134,7 +1138,7 @@ async function initializeHistoryCounts(room) {
     const applied = await runTransaction(store, async tx => {
       const latest = (await tx.get(room)).data();
       if (latest.historyCounts) return true;
-      if (latest.historyRevision !== baseline.historyRevision) return false;
+      if (latest.historyRevision !== baseline.historyRevision || latest.session?.id !== baseline.session.id) return false;
       tx.update(room, { historyCounts: counts });
       return true;
     });
@@ -1153,8 +1157,9 @@ function saveMatchRecord(tx, room, court, match, data) {
     court: court.label,
     players,
     filterKeys: historyFilterKeys(match.teams),
+    session: data.session?.id ?? null,
   });
-  updateHistoryCounts(tx, room, data, [], players);
+  updateHistoryCounts(tx, room, data, [], players, data.session?.id);
 }
 
 async function changeActiveSeats(room, edits, expectedPartner, placement) {
@@ -1163,6 +1168,7 @@ async function changeActiveSeats(room, edits, expectedPartner, placement) {
     if (expectedPartner && partnerOf(data, expectedPartner.player) !== expectedPartner.partner) {
       throw new Error('搭檔綁定已更新，請重新選取球員。');
     }
+    if (data.sessionsReady && !data.session) throw new Error('請先到「場次」選擇日期並開團。');
     const courts = roomCourts(data);
     let queueUpdate = {};
     if (placement) {
@@ -1284,7 +1290,7 @@ function matchHistoryInfo(match, formatter = historyDate) {
   return element('span', '', element('strong', match.court), when, element('span', elapsed));
 }
 
-function matchHistory(room, getPlayers) {
+function matchHistory(room, getPlayers, onRecords) {
   const results = element('div');
   const dialog = dismissibleDialog();
   dialog.setAttribute('aria-label', '對戰紀錄設定');
@@ -1292,8 +1298,10 @@ function matchHistory(room, getPlayers) {
   panel.className = 'history-panel';
   let stop;
   let pageSize = 30;
-  let selectedIds;
+  let selectedIds = [];
   let selectedRecord;
+  let sessionId = null;
+  let loaded;
 
   function historyInput(type, value) {
     const input = element('input');
@@ -1365,7 +1373,7 @@ function matchHistory(room, getPlayers) {
           const [latest, roomSnapshot] = await Promise.all([tx.get(record.ref), tx.get(room)]);
           if (!latest.exists()) throw new Error('這筆對戰紀錄已被刪除。');
           tx.update(record.ref, edits);
-          updateHistoryCounts(tx, room, roomSnapshot.data(), latest.data().players, players);
+          updateHistoryCounts(tx, room, roomSnapshot.data(), latest.data().players, players, latest.data().session);
         });
         dialog.close();
       }));
@@ -1381,7 +1389,7 @@ function matchHistory(room, getPlayers) {
         const [latest, roomSnapshot] = await Promise.all([tx.get(record.ref), tx.get(room)]);
         if (!latest.exists()) return;
         tx.delete(record.ref);
-        updateHistoryCounts(tx, room, roomSnapshot.data(), latest.data().players, []);
+        updateHistoryCounts(tx, room, roomSnapshot.data(), latest.data().players, [], latest.data().session);
       });
       dialog.close();
       toast('已刪除對戰紀錄。');
@@ -1393,82 +1401,439 @@ function matchHistory(room, getPlayers) {
     dialog.showModal();
   }
 
-  function load() {
-    stop?.();
-    stop = undefined;
-    const ids = selectedIds;
-    if (ids.length > 4) {
-      results.replaceChildren(element('p', '沒有符合的對戰紀錄。'));
+  function render() {
+    if (!sessionId) {
+      results.replaceChildren(element('p', '開團後的對戰紀錄會顯示在這裡，過去的紀錄請到「場次」查看。'));
       return;
     }
-    results.replaceChildren(element('p', '載入對戰紀錄…'));
-    const constraints = [orderBy('startedAt', 'desc'), limit(pageSize + 1)];
-    if (ids.length) constraints.unshift(where('filterKeys', 'array-contains', matchFilterKey(ids.slice(0, 2))));
-    stop = listen(query(collection(room, 'matchHistory'), ...constraints), snapshot => {
-      const records = snapshot.docs.slice(0, pageSize).filter(record => {
-        if (ids.length <= 2) return true;
-        const players = record.data().players;
-        return ids.every(id => players.some(player => player?.id === id));
-      });
-      if (!records.length && ids.length > 2 && snapshot.size > pageSize) {
-        pageSize *= 2;
-        load();
-        return;
+    if (!loaded) {
+      results.replaceChildren(element('p', '載入對戰紀錄…'));
+      return;
+    }
+    const ids = selectedIds;
+    const matching = loaded.filter(record => {
+      const players = record.data().players;
+      return ids.every(id => players.some(player => player?.id === id));
+    });
+    const records = matching.slice(0, pageSize);
+    const rows = records.map(record => {
+      const match = record.data();
+      const sides = historySides(match.players, ids);
+      const info = matchHistoryInfo(match);
+      const edit = iconButton('✏️', '編輯紀錄', () => showEdit(record));
+      const remove = iconButton('🗑️', '刪除紀錄', () => confirmRemoval(record));
+      remove.classList.add('history-delete');
+      const actions = element('div', '', edit, remove);
+      actions.className = 'history-actions';
+      const summary = element('button', '', sides[0], info, sides[1]);
+      summary.type = 'button';
+      summary.className = 'history-summary';
+      const row = element('article', '', summary, actions);
+      row.className = 'history-row';
+      function renderSelection() {
+        const selected = selectedRecord === record.id;
+        row.classList.toggle('history-selected', selected);
+        summary.setAttribute('aria-pressed', String(selected));
+        actions.hidden = !selected;
       }
-      const rows = records.map(record => {
-        const match = record.data();
-        const sides = historySides(match.players, ids);
-        const info = matchHistoryInfo(match);
-        const edit = iconButton('✏️', '編輯紀錄', () => showEdit(record));
-        const remove = iconButton('🗑️', '刪除紀錄', () => confirmRemoval(record));
-        remove.classList.add('history-delete');
-        const actions = element('div', '', edit, remove);
-        actions.className = 'history-actions';
-        const summary = element('button', '', sides[0], info, sides[1]);
-        summary.type = 'button';
-        summary.className = 'history-summary';
-        const row = element('article', '', summary, actions);
-        row.className = 'history-row';
-        function renderSelection() {
-          const selected = selectedRecord === record.id;
-          row.classList.toggle('history-selected', selected);
-          summary.setAttribute('aria-pressed', String(selected));
-          actions.hidden = !selected;
+      summary.addEventListener('click', () => {
+        const previous = results.querySelector('.history-selected');
+        selectedRecord = selectedRecord === record.id ? undefined : record.id;
+        if (previous && previous !== row) {
+          previous.classList.remove('history-selected');
+          previous.querySelector('.history-summary').setAttribute('aria-pressed', 'false');
+          previous.querySelector('.history-actions').hidden = true;
         }
-        summary.addEventListener('click', () => {
-          const previous = results.querySelector('.history-selected');
-          selectedRecord = selectedRecord === record.id ? undefined : record.id;
-          if (previous && previous !== row) {
-            previous.classList.remove('history-selected');
-            previous.querySelector('.history-summary').setAttribute('aria-pressed', 'false');
-            previous.querySelector('.history-actions').hidden = true;
-          }
-          renderSelection();
-        });
         renderSelection();
-        return row;
       });
-      if (!rows.length) rows.push(element('p', '沒有符合的對戰紀錄。'));
-      if (snapshot.size > pageSize) rows.push(button('顯示更多', () => {
-        pageSize += 30;
-        load();
-      }, true));
-      results.replaceChildren(...rows);
+      renderSelection();
+      return row;
+    });
+    if (!rows.length) rows.push(element('p', '沒有符合的對戰紀錄。'));
+    if (matching.length > pageSize) rows.push(button('顯示更多', () => {
+      pageSize += 30;
+      render();
+    }, true));
+    results.replaceChildren(...rows);
+  }
+
+  // One subscription per session. Player filters run on the loaded records.
+  function load() {
+    stop?.();
+    stop = loaded = undefined;
+    render();
+    if (!sessionId) return;
+    const id = sessionId;
+    stop = listen(query(collection(room, 'matchHistory'), where('session', '==', id)), snapshot => {
+      loaded = snapshot.docs.filter(record => record.data().session === id)
+        .sort((a, b) => b.data().startedAt.toMillis() - a.data().startedAt.toMillis());
+      onRecords?.(loaded.map(record => record.data()));
+      render();
     }, error => {
       toastError(error);
       results.replaceChildren(button('重試載入紀錄', load, true));
-    }, {includeMetadataChanges:true},ids);
+    }, { includeMetadataChanges: true }, []);
   }
 
   return {
     panel,
-    select(ids) {
-      const next = [...new Set(ids)].sort();
-      if (selectedIds && matchFilterKey(next) === matchFilterKey(selectedIds)) return;
-      selectedIds = next;
+    show(id) {
+      if (id === sessionId) return;
+      sessionId = id;
       selectedRecord = undefined;
       pageSize = 30;
       load();
+    },
+    select(ids) {
+      const next = [...new Set(ids)].sort();
+      if (matchFilterKey(next) === matchFilterKey(selectedIds)) return;
+      selectedIds = next;
+      selectedRecord = undefined;
+      pageSize = 30;
+      render();
+    },
+  };
+}
+
+function emptyQueues(data) {
+  return Object.fromEntries(allQueueIds(data).map(id => [id, [null, null, null, null]]));
+}
+
+function requireSessionNetwork() {
+  if (localBoard || connection.paused || !navigator.onLine) {
+    throw new Error('新增、切換和結束場次需要網路，請連線後再試。');
+  }
+}
+
+// One-time upgrade of rooms used before sessions existed. Every step can safely run again.
+async function prepareSessions(room) {
+  const adopted = doc(collection(room, 'sessions'));
+  await runTransaction(store, async tx => {
+    const data = (await tx.get(room)).data();
+    const active = Object.values(roomCourts(data)).some(court => court.match);
+    if (data.session || !data.open && !active) return;
+    const midnight = fromDateInput(taipeiDay(Date.now()) + 'T00:00');
+    const openedAt = Timestamp.fromMillis(Math.max(midnight, data.scheduleOpenedAt?.toMillis() ?? 0));
+    tx.set(adopted, { title: '', startsAt: openedAt, openedAt, status: 'live' });
+    tx.update(room, { session: { id: adopted.id, title: '', startsAt: openedAt, openedAt }, historyCounts: null });
+  });
+  const data = (await getDocFromServer(room)).data();
+  if (data.sessionsReady) return;
+  const [history, members] = await Promise.all([
+    getDocsFromServer(collection(room, 'matchHistory')), getDocsFromServer(collection(room, 'memberDetails')),
+  ]);
+  const since = data.session?.openedAt.toMillis() ?? Infinity;
+  const untagged = history.docs.map(record => ({ id: record.id, value: record.data() })).filter(({ value }) => !value.session);
+  const tags = untagged.filter(({ value }) => value.startedAt.toMillis() >= since).map(({ id }) => [id, data.session.id]);
+  const days = legacySessions(data, new Map(members.docs.map(entry => [entry.id, entry.data()])),
+    untagged.filter(({ value }) => value.startedAt.toMillis() < since), !data.session);
+  for (const { id, startsAt, roster, records } of days) {
+    const time = Timestamp.fromMillis(startsAt);
+    await setDoc(doc(room, 'sessions', id),
+      { title: '', startsAt: time, openedAt: time, endedAt: time, status: 'ended', legacy: true, roster }, { merge: true });
+    for (const record of records) tags.push([record, id]);
+  }
+  for (let start = 0; start < tags.length; start += 100) {
+    const batch = tags.slice(start, start + 100);
+    await runTransaction(store, async tx => {
+      const latest = (await tx.get(room)).data();
+      const records = await Promise.all(batch.map(([id]) => tx.get(doc(room, 'matchHistory', id))));
+      records.forEach((record, index) => {
+        if (record.exists() && !record.data().session) tx.update(record.ref, { session: batch[index][1] });
+      });
+      tx.update(room, { historyRevision: (latest.historyRevision ?? 0) + 1 });
+    });
+  }
+  await runTransaction(store, async tx => {
+    const latest = (await tx.get(room)).data();
+    if (latest.sessionsReady) return;
+    tx.update(room, { sessionsReady: true, historyCounts: latest.session ? null : {} });
+  });
+}
+
+async function startSession(room, id) {
+  requireSessionNetwork();
+  const target = doc(room, 'sessions', id);
+  const stale = (await getDocsFromServer(collection(room, 'memberDetails'))).docs.map(entry => entry.id);
+  await runTransaction(store, async tx => {
+    const [data, session] = (await Promise.all([tx.get(room), tx.get(target)])).map(entry => entry.data());
+    if (!data.sessionsReady) throw new Error('正在整理舊紀錄，請稍後再試。');
+    if (data.session) throw new Error('請先結束目前的場次。');
+    if (!session) throw new Error('這個場次已被刪除。');
+    if (Object.values(roomCourts(data)).some(court => court.match)) throw new Error('請先結束場上的對戰。');
+    const reopening = session.status === 'ended';
+    const roster = session.roster || {};
+    const openedAt = session.openedAt || serverTimestamp();
+    tx.update(room, {
+      session: { id, title: session.title || '', startsAt: session.startsAt, openedAt },
+      open: true, stats: {}, scheduleOpenedAt: serverTimestamp(),
+      playerDetails: boardDetails(data, roster), queueDrafts: emptyQueues(data), activePlayers: [],
+      historyCounts: reopening ? null : {},
+    });
+    for (const player of new Set([...stale, ...Object.keys(roster)])) {
+      const saved = Object.hasOwn(data.players, player) ? privateDetails(roster[player]) : {};
+      if (Object.keys(saved).length) tx.set(doc(room, 'memberDetails', player), saved);
+      else tx.delete(doc(room, 'memberDetails', player));
+    }
+    tx.update(target, { status: 'live', openedAt });
+  });
+}
+
+async function endSession(room, id) {
+  requireSessionNetwork();
+  await runTransaction(store, async tx => {
+    const data = (await tx.get(room)).data();
+    if (data.session?.id !== id) throw new Error('場次已變更，請重新確認。');
+    if (Object.values(roomCourts(data)).some(court => court.match)) throw new Error('請先結束場上的對戰。');
+    const target = doc(room, 'sessions', id);
+    const previous = (await tx.get(target)).data();
+    const entries = await Promise.all(Object.keys(data.players).map(player => tx.get(doc(room, 'memberDetails', player))));
+    const details = new Map(entries.filter(entry => entry.exists()).map(entry => [entry.id, entry.data()]));
+    // Replaces the archived roster as a whole, so values cleared after reopening stay cleared.
+    tx.set(target, {
+      ...previous, status: 'ended', endedAt: serverTimestamp(), order: orderedCheckin(data),
+      roster: archiveRoster(data, details, attendanceOf),
+    });
+    tx.update(room, {
+      session: null, open: false, stats: {}, playerDetails: boardDetails(data),
+      queueDrafts: emptyQueues(data), activePlayers: [], historyCounts: {},
+    });
+    for (const player of details.keys()) tx.delete(doc(room, 'memberDetails', player));
+  });
+}
+
+function sessionManager(room, getRoom, settle) {
+  const dialog = dismissibleDialog();
+  dialog.className = 'session-dialog';
+  dialog.setAttribute('aria-label', '場次');
+  const editor = dismissibleDialog();
+  editor.setAttribute('aria-label', '編輯場次');
+  const details = dismissibleDialog();
+  details.className = 'session-dialog';
+  details.setAttribute('aria-label', '場次紀錄');
+  const list = element('div');
+  let stop, items;
+
+  const nameOf = item => sessionLabel(item.startsAt.toMillis()) + (item.title ? ' · ' + item.title : '');
+
+  function scheduleFields(startsAt, value = '') {
+    const when = element('input');
+    when.type = 'datetime-local';
+    when.required = true;
+    when.value = toDateInput(startsAt);
+    const name = element('input');
+    name.maxLength = 40;
+    name.placeholder = '例如：週六晚場';
+    name.value = value;
+    return { when, name, fields: [field('日期時間（台北）', when), field('名稱（選填）', name)] };
+  }
+
+  const nextHour = () => Math.ceil(Date.now() / 3600000) * 3600000;
+  const { when, name, fields } = scheduleFields(nextHour());
+  const repeat = element('select');
+  for (let count = 1; count <= 12; count++) {
+    const option = element('option', count === 1 ? '只建立這一場' : '每週一場，共 ' + count + ' 場');
+    option.value = String(count);
+    repeat.append(option);
+  }
+  const creator = element('details', '', element('summary', '新增場次'), form('建立場次', [...fields, field('重複', repeat)], async () => {
+    requireSessionNetwork();
+    const dates = weeklyDates(fromDateInput(when.value), Number(repeat.value));
+    const entries = dates.map(date => [doc(collection(room, 'sessions')), {
+      title: name.value.trim(), startsAt: Timestamp.fromMillis(date), status: 'planned',
+    }]);
+    await runTransaction(store, async tx => {
+      for (const [ref, value] of entries) tx.set(ref, value);
+    });
+    repeat.value = '1';
+    creator.open = false;
+    toast('已建立 ' + entries.length + ' 個場次。');
+  }));
+  dialog.append(dialogHeading('場次', dialog), list, creator);
+  dialog.addEventListener('close', () => { stop?.(); stop = items = undefined; });
+
+  function edit(item) {
+    const { when, name, fields } = scheduleFields(item.startsAt.toMillis(), item.title);
+    editor.replaceChildren(dialogHeading('編輯場次', editor), form('儲存場次', fields, async () => {
+      requireSessionNetwork();
+      const startsAt = Timestamp.fromMillis(fromDateInput(when.value));
+      const title = name.value.trim();
+      await runTransaction(store, async tx => {
+        const target = doc(room, 'sessions', item.id);
+        const [data, saved] = await Promise.all([tx.get(room), tx.get(target)]);
+        if (!saved.exists()) throw new Error('這個場次已被刪除。');
+        tx.update(target, { startsAt, title });
+        const live = data.data().session;
+        if (live?.id === item.id) tx.update(room, { session: { ...live, startsAt, title } });
+      });
+      editor.close();
+    }));
+    editor.showModal();
+  }
+
+  async function start(item) {
+    requireSessionNetwork();
+    const today = taipeiDay(Date.now()) === taipeiDay(item.startsAt.toMillis());
+    if (item.status === 'ended') {
+      if (!confirm('要重新開啟 ' + nameOf(item) + ' 嗎？會恢復當時的報到與繳費資料。')) return;
+    } else if (!today && !confirm(nameOf(item) + ' 不是今天的場次，確定要現在開團嗎？')) return;
+    await settle();
+    await startSession(room, item.id);
+    dialog.close();
+    toast('已開團：' + nameOf(item) + '。');
+  }
+
+  async function finishSession(item) {
+    requireSessionNetwork();
+    if (!confirm('要結束 ' + nameOf(item) + ' 嗎？報到、繳費與對戰紀錄會存檔，排點板會清空。')) return;
+    await settle();
+    await endSession(room, item.id);
+    toast('已結束並存檔。');
+  }
+
+  async function remove(item) {
+    requireSessionNetwork();
+    if (!confirm('要刪除 ' + nameOf(item) + ' 嗎？')) return;
+    await runTransaction(store, async tx => {
+      const target = doc(room, 'sessions', item.id);
+      const saved = (await tx.get(target)).data();
+      if (saved && saved.status !== 'planned') throw new Error('這個場次已經開過團，無法刪除。');
+      if (saved) tx.delete(target);
+    });
+    toast('已刪除場次。');
+  }
+
+  async function show(item) {
+    requireSessionNetwork();
+    const saved = (await getDocFromServer(doc(room, 'sessions', item.id))).data();
+    const roster = saved.roster || {};
+    const attended = id => roster[id].attendance !== 'absent';
+    const known = (saved.order || []).filter(id => Object.hasOwn(roster, id));
+    const rest = Object.keys(roster).filter(id => !known.includes(id))
+      .sort((a, b) => roster[a].name.localeCompare(roster[b].name, 'zh-Hant'));
+    const ids = [...known, ...rest].sort((a, b) => attended(b) - attended(a));
+    const played = new Map();
+
+    async function savePayment(id, key, value) {
+      requireSessionNetwork();
+      const target = doc(room, 'sessions', item.id);
+      await runTransaction(store, async tx => {
+        const latest = (await tx.get(target)).data();
+        if (latest?.status !== 'ended') throw new Error('這個場次已重新開啟，請到「報到」登記繳費。');
+        tx.update(target, { ['roster.' + id + '.' + key]: value });
+      });
+      roster[id][key] = value;
+    }
+
+    const body = element('tbody', '', ...ids.map(id => {
+      const entry = roster[id];
+      const method = paymentChoices(entry.paymentMethod, (control, value) => perform(control, async () => {
+        try { await savePayment(id, 'paymentMethod', value); }
+        finally { method.setValue(entry.paymentMethod); }
+      }));
+      for (const option of method.options) option.input.setAttribute('aria-label', entry.name + '付款方式 ' + option.method);
+      const amount = element('input');
+      amount.type = 'number';
+      amount.min = '0';
+      amount.step = '1';
+      amount.value = entry.paymentAmount ?? '';
+      amount.setAttribute('aria-label', entry.name + '付款金額');
+      amount.onchange = () => perform(amount, async () => {
+        const value = amount.value === '' ? null : Number(amount.value);
+        try {
+          if (value !== null && (!Number.isSafeInteger(value) || value < 0)) throw new Error('請輸入非負整數的付款金額。');
+          await savePayment(id, 'paymentAmount', value);
+        } finally { amount.value = entry.paymentAmount ?? ''; }
+      });
+      const label = element('th', entry.name);
+      label.scope = 'row';
+      const count = element('td', '0');
+      played.set(id, count);
+      return element('tr', '', label, element('td', attended(id) ? '已報到' : '未報到'),
+        element('td', entry.checkedInAt ? historyDate.format(entry.checkedInAt.toDate()) : '—'), count,
+        element('td', '', method.group), element('td', '', amount));
+    }));
+    const headings = ['球員', '報到', '報到時間', '場數', '付款方式', '金額（NT$）'].map(label => {
+      const heading = element('th', label);
+      heading.scope = 'col';
+      return heading;
+    });
+    const table = element('div', '', element('table', '', element('thead', '', element('tr', '', ...headings)), body));
+    table.className = 'session-table';
+    const exports = element('div', '', ...[['Excel', 'xlsx'], ['PDF', 'pdf'], ['CSV', 'csv']].map(([label, format]) =>
+      button('匯出 ' + label, () => downloadCheckin(format, roomName(room.id, getRoom()), [checkinHeaders, ...ids.map(id => {
+        const entry = roster[id];
+        return [entry.name, entry.paymentMethod || '', entry.paymentAmount ?? '',
+          entry.checkedInAt ? historyDate.format(entry.checkedInAt.toDate()) : '', attended(id) ? '已報到' : '未報到'];
+      })], item.startsAt.toDate()), true)));
+    exports.className = 'checkin-export-options';
+    const history = matchHistory(room, () => getRoom().players, records => {
+      const counts = new Map();
+      for (const record of records) for (const id of historyPlayerIds(record.players)) counts.set(id, (counts.get(id) || 0) + 1);
+      for (const [id, cell] of played) cell.textContent = String(counts.get(id) || 0);
+    });
+    history.show(item.id);
+    details.onclose = () => { history.show(null); details.replaceChildren(); };
+    details.replaceChildren(dialogHeading(nameOf(item), details),
+      ...(saved.legacy ? [element('p', '這是依日期整理的舊紀錄。繳費與報到時間只保留每位球員最後一次的登記。')] : []),
+      element('p', '報到 ' + ids.filter(attended).length + ' 人，已登記收費 NT$ ' + new Intl.NumberFormat('zh-TW')
+        .format(ids.reduce((sum, id) => sum + (roster[id].paymentAmount || 0), 0))),
+      exports, table, history.panel);
+    details.showModal();
+  }
+
+  function row(item, live, ...actions) {
+    const info = element('div', '', element('strong', sessionLabel(item.startsAt.toMillis())));
+    if (item.title) info.append(element('span', item.title));
+    if (live) info.append(element('small', getRoom().open ? '進行中' : '已暫停'));
+    const controls = element('div', '', ...actions);
+    controls.className = 'session-actions';
+    const node = element('div', '', info, controls);
+    node.className = 'session-row' + (live ? ' session-live' : '');
+    return node;
+  }
+
+  function refresh() {
+    const data = getRoom();
+    if (!dialog.open || !data) return;
+    if (localBoard || connection.paused) {
+      list.replaceChildren(element('p', '離線時可以繼續目前的場次。新增、切換和結束場次需要網路。'));
+      return;
+    }
+    if (!items || !data.sessionsReady) {
+      list.replaceChildren(element('p', items ? '正在依日期整理舊紀錄…' : '載入場次…'));
+      return;
+    }
+    const live = items.find(item => item.id === data.session?.id);
+    const planned = items.filter(item => item.status === 'planned').sort((a, b) => a.startsAt.toMillis() - b.startsAt.toMillis());
+    const ended = items.filter(item => item.status === 'ended');
+    const startButton = item => button('開團', () => start(item));
+    const nodes = [];
+    if (live) nodes.push(row(live, true, button('編輯', () => edit(live), true), button('結束場次', () => finishSession(live))));
+    nodes.push(element('h3', '即將到來'));
+    nodes.push(...(planned.length ? planned.map(item => row(item, false, button('編輯', () => edit(item), true),
+      button('刪除', () => remove(item), true), ...(live ? [] : [startButton(item)]))) : [element('p', '還沒有安排場次，請從下方新增。')]));
+    if (ended.length) {
+      nodes.push(element('h3', '過去的場次'), ...ended.map(item => row(item, false, button('查看紀錄', () => show(item), true),
+        ...(live || item.legacy ? [] : [button('重新開啟', () => start(item), true)]))));
+    }
+    list.replaceChildren(...nodes);
+  }
+
+  return {
+    dialogs: [dialog, editor, details],
+    refresh,
+    open() {
+      if (dialog.open) return;
+      when.value = toDateInput(nextHour());
+      dialog.showModal();
+      refresh();
+      if (localBoard || connection.paused) return;
+      stop = listen(query(collection(room, 'sessions'), orderBy('startsAt', 'desc'), limit(200)), snapshot => {
+        items = snapshot.docs.map(entry => ({ ...entry.data({ serverTimestamps: 'estimate' }), id: entry.id }));
+        if (!items.length) creator.open = true;
+        refresh();
+      });
     },
   };
 }
@@ -1478,7 +1843,7 @@ function hostView(room, user, delegated) {
   hostMounted=true;
   if (!localBoard) {
     const midnight = Date.parse(new Date(Date.now()+28800000).toISOString().slice(0,10)+'T00:00:00+08:00');
-    listen(query(collection(room,'matchHistory'),where('startedAt','>=',Timestamp.fromMillis(midnight))), snapshot=>{
+    listen(query(collection(room,'matchHistory'),where('startedAt','>=',Timestamp.fromMillis(Math.min(midnight,Date.now()-12*3600000)))), snapshot=>{
       if(!snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) rememberPart('games',docsByPath(snapshot));
     },toastError,{includeMetadataChanges:true});
   }
@@ -1580,14 +1945,25 @@ function hostView(room, user, delegated) {
   }
   const broadcastSwitch = switchInput('廣播', 'autoBroadcast');
   const notifySwitch = switchInput('通知', 'autoNotify');
-  const openSwitch = switchInput('開團', 'open', enabled => runTransaction(store, async tx => {
-    const data = (await tx.get(room)).data();
-    if (enabled === data.open) return;
-    if (!enabled && Object.values(roomCourts(data)).some(court => court.match)) {
-      throw new Error('請先結束場上的對戰。');
+  // The switch pauses and resumes the live session. Ending it is a separate step in 場次.
+  const openSwitch = switchInput('開團', 'open', async enabled => {
+    if (enabled && !current?.session) {
+      openSwitch.toggle.checked = false;
+      sessions.open();
+      return;
     }
-    tx.update(room, enabled ? { open: true, stats: {}, scheduleOpenedAt: serverTimestamp() } : { open: false });
-  }));
+    const changed = await runTransaction(store, async tx => {
+      const data = (await tx.get(room)).data();
+      if (enabled === data.open) return false;
+      if (enabled && !data.session) throw new Error('場次已結束，請重新選擇場次。');
+      if (!enabled && Object.values(roomCourts(data)).some(court => court.match)) {
+        throw new Error('請先結束場上的對戰。');
+      }
+      tx.update(room, { open: enabled });
+      return true;
+    });
+    if (changed) toast(enabled ? '已繼續開團。' : '已暫停開團，報到與排點都會保留。結束請到「場次」。');
+  });
   const autoScheduleSwitch = switchInput('自動排點', 'autoSchedule', async enabled => {
     await queueInitializing;
     await queueWrite;
@@ -1631,7 +2007,9 @@ function hostView(room, user, delegated) {
     nameDialog.open(roomName(room.id, current));
   });
   roomSettings.classList.add('room-info');
-  const toolbar = element('div', '', openSwitch.label, broadcastSwitch.label, notifySwitch.label, autoScheduleSwitch.label, info, roomSettings);
+  const sessionButton = button('📅 場次', () => sessions.open(), true);
+  sessionButton.classList.add('room-info');
+  const toolbar = element('div', '', sessionButton, openSwitch.label, broadcastSwitch.label, notifySwitch.label, autoScheduleSwitch.label, info, roomSettings);
   toolbar.className = 'header-controls';
   const returnButton = button('返回主頁', returnToEntry, true);
   returnButton.classList.add('header-return');
@@ -1684,7 +2062,14 @@ function hostView(room, user, delegated) {
   const history = matchHistory(room, () => current.players);
   const lowerBoard = element('div', '', sidebar, history.panel);
   lowerBoard.className = 'lower-board';
-  const board = element('div', '', element('div', '', settings, courtsPanel), lowerBoard);
+  const sessionNotice = () => {
+    const notice = element('div', '', element('span', '目前沒有進行中的場次。'), button('選擇場次開團', () => sessions.open()));
+    notice.className = 'session-notice';
+    notice.hidden = true;
+    return notice;
+  };
+  const boardNotice = sessionNotice(), checkinNotice = sessionNotice();
+  const board = element('div', '', element('div', '', boardNotice, settings, courtsPanel), lowerBoard);
   board.className = 'board';
   const courtDialog = dismissibleDialog();
   courtDialog.setAttribute('aria-label', '場地設定');
@@ -1705,7 +2090,7 @@ function hostView(room, user, delegated) {
     exportDialog.showModal();
   }, true));
   checkinToolbar.className = 'checkin-toolbar';
-  attendancePanel.append(checkinToolbar);
+  attendancePanel.append(checkinNotice, checkinToolbar);
   const boardTab = navigationTab('排點', '🏸', () => showHostTab(false));
   const checkinTab = navigationTab('報到', '✓', () => showHostTab(true));
   boardTab.setAttribute('aria-pressed', 'true');
@@ -1717,6 +2102,13 @@ function hostView(room, user, delegated) {
   content.replaceChildren(roomPanel, nameDialog.dialog, board, attendancePanel, playerDialog, courtDialog, queueChoice, addMemberDialog, exportDialog);
 
   let current;
+  const sessions = sessionManager(room, () => current, async () => {
+    if (boardBusy) throw new Error('正在處理排點，請稍後再試。');
+    await queueInitializing;
+    await queueWrite;
+  });
+  content.append(...sessions.dialogs);
+  let preparingSessions = false;
   let lastRoomActivity = 0;
   function recordRoomActivity(force = false) {
     if (!current || connection.paused || !navigator.onLine || document.hidden && !force) return;
@@ -1862,6 +2254,8 @@ function hostView(room, user, delegated) {
         const dayStart = Date.parse(today + 'T00:00:00+08:00');
         const baseline = localBoard ? localSnapshot(room.path).data() : (await getDocFromServer(room)).data();
         if (!allQueueIds(baseline).includes(id)) return;
+        const session = baseline.session;
+        const since = session?.openedAt?.toMillis() ?? dayStart;
         const preliminary = selectionCandidates(baseline, id, !automatic);
         if (automatic && preliminary.lineup.every(Boolean)) return;
         if (preliminary.ids.length < 4) {
@@ -1870,16 +2264,16 @@ function hostView(room, user, delegated) {
         }
         const [historySnapshot, memberSnapshot] = localBoard ?
           [localSnapshot(room.path+'/matchHistory'),localSnapshot(room.path+'/memberDetails')] : await Promise.all([
-          getDocsFromServer(query(collection(room, 'matchHistory'), where('startedAt', '>=', Timestamp.fromMillis(dayStart)))),
+          getDocsFromServer(query(collection(room, 'matchHistory'), where('session', '==', session?.id ?? ''))),
           getDocsFromServer(collection(room, 'memberDetails')),
         ]);
-        const records = historySnapshot.docs.map(record => record.data()).filter(r=>r.startedAt.toMillis()>=dayStart);
+        const records = historySnapshot.docs.map(record => record.data()).filter(r => session && r.session === session.id);
         const memberDetails = new Map(memberSnapshot.docs.map(record => [record.id, record.data()]));
         const firstGame = records.reduce((first, record) => Math.min(first, record.startedAt.toMillis()), now);
         const result = await runTransaction(store, async tx => {
           const data = (await tx.get(room)).data();
           if (!allQueueIds(data).includes(id)) return { missing: true };
-          if (data.historyRevision !== baseline.historyRevision) return { retry: true };
+          if (data.historyRevision !== baseline.historyRevision || data.session?.id !== session?.id) return { retry: true };
           const { lineup, fixed, ids } = selectionCandidates(data, id, !automatic);
           if (automatic && lineup.every(Boolean)) return { missing: true };
           if (ids.length < 4 || fixed.some(player => player && !ids.includes(player))) return { unavailable: true };
@@ -1888,7 +2282,7 @@ function hostView(room, user, delegated) {
             const added = data.playerDetails?.[player]?.scheduleJoinedAt?.toMillis();
             const fallback = Math.min(data.scheduleOpenedAt?.toMillis() ?? now, firstGame);
             const joinedAt = Math.max(checked ?? 0, added ?? 0) || fallback;
-            return [player, Math.max(dayStart, Math.min(now, joinedAt))];
+            return [player, Math.max(since, Math.min(now, joinedAt))];
           }));
           const summary = summarizeMatches(records, joined, now);
           const candidates = ids.map(player => {
@@ -2054,6 +2448,7 @@ function hostView(room, user, delegated) {
     strength.value = details?.strength ?? '';
     const privateRef = doc(room, 'memberDetails', id);
     const privateDetails = (localBoard ? localSnapshot(privateRef.path) : await getDoc(privateRef)).data();
+    const session = current.session?.id;
     const paymentMethod = paymentChoices(privateDetails?.paymentMethod);
     paymentMethod.group.setAttribute('role', 'group');
     paymentMethod.group.setAttribute('aria-label', '繳費方式');
@@ -2064,7 +2459,8 @@ function hostView(room, user, delegated) {
     paymentAmount.value = privateDetails?.paymentAmount ?? '';
     playerDialog.replaceChildren(dialogHeading('編輯球員', playerDialog),
       form('儲存球員', [field('姓名', name), field('戰力', strength),
-        element('div', '', element('strong', '繳費方式'), paymentMethod.group), field('繳費金額（新台幣）', paymentAmount)], async () => {
+        ...(session ? [element('div', '', element('strong', '繳費方式'), paymentMethod.group),
+          field('繳費金額（新台幣）', paymentAmount)] : [])], async () => {
         const label = name.value.trim();
         const rating = strength.value === '' ? null : Number(strength.value);
         const amount = paymentAmount.value === '' ? null : Number(paymentAmount.value);
@@ -2098,7 +2494,8 @@ function hostView(room, user, delegated) {
             playerDetails: { ...data.playerDetails, [id]: { ...data.playerDetails?.[id], strength: rating } },
           });
           const method = paymentMethod.value.trim();
-          if (method !== (privateDetails?.paymentMethod ?? '') || amount !== (privateDetails?.paymentAmount ?? null)) {
+          if (session && (method !== (privateDetails?.paymentMethod ?? '') || amount !== (privateDetails?.paymentAmount ?? null))) {
+            if (data.session?.id !== session) throw new Error('場次已變更，請重新開啟球員資料。');
             tx.set(privateRef, { paymentMethod: method, paymentAmount: amount }, { merge: true });
           }
         });
@@ -2366,6 +2763,7 @@ function hostView(room, user, delegated) {
         const queued = new Set(allQueueIds(data).flatMap(key => data.queueDrafts?.[key] || []));
         const playerDetails = { ...data.playerDetails };
         const checkingIn = from === 'absent' && to === 'ready';
+        if (checkingIn && !data.session) throw new Error('請先到「場次」選擇日期並開團，再為球員報到。');
         const changes = { playerDetails };
         for (const id of ids) {
           if (!Object.hasOwn(data.players, id) || attendanceOf(data, id) !== from || playing(courts, id) || queued.has(id)) {
@@ -2990,8 +3388,17 @@ function hostView(room, user, delegated) {
         details?.checkedInAt ? historyDate.format(details.checkedInAt.toDate()) : '',
         attendanceOf(current, id) === 'absent' ? '未報到' : '已報到'];
     })];
-    downloadCheckin(format, roomName(room.id, current), rows);
+    downloadCheckin(format, roomName(room.id, current), rows, current.session?.startsAt.toDate());
     exportDialog.close();
+  }
+
+  async function savePayment(id, fields) {
+    const session = current.session?.id;
+    await runTransaction(store, async tx => {
+      const data = (await tx.get(room)).data();
+      if (!session || data.session?.id !== session) throw new Error('場次已變更，請重新登記繳費。');
+      tx.set(doc(room, 'memberDetails', id), fields, { merge: true });
+    });
   }
 
   async function reorderCheckin(source, target, after) {
@@ -3087,9 +3494,8 @@ function hostView(room, user, delegated) {
       },toastError,{includeMetadataChanges:true});
       renderCheckin();
     }
-    if (!showCheckin) {
-      drawConnector();
-    }
+    if (showCheckin) renderCheckin();
+    else drawConnector();
   }
 
   showHostTab(params.get('tab') === 'checkin');
@@ -3105,6 +3511,7 @@ function hostView(room, user, delegated) {
       });
       attendancePanel.append(element('table', '', element('thead', '', element('tr', '', ...headings)), element('tbody')));
     }
+    attendancePanel.querySelector('table').hidden = !current.session;
     const body = attendancePanel.querySelector('tbody');
     for (const [index, [id, name]] of ordered.entries()) {
       if (!checkinRows.has(id)) {
@@ -3119,10 +3526,9 @@ function hostView(room, user, delegated) {
         };
         const checked = element('input');
         checked.type = 'checkbox';
-        const ref = doc(room, 'memberDetails', id);
         const method = paymentChoices('', (control, value) => perform(control, async () => {
           try {
-            await setDoc(ref, { paymentMethod: value }, { merge: true });
+            await savePayment(id, { paymentMethod: value });
           } finally {
             renderCheckin();
           }
@@ -3133,7 +3539,7 @@ function hostView(room, user, delegated) {
             if (value !== null && (!Number.isSafeInteger(value) || value < 0)) {
               throw new Error('請輸入非負整數的付款金額。');
             }
-            await setDoc(ref, { paymentAmount: value }, { merge: true });
+            await savePayment(id, { paymentAmount: value });
           } finally {
             renderCheckin();
           }
@@ -3238,7 +3644,22 @@ function hostView(room, user, delegated) {
       const { lastUsedAt: currentUsed, ...currentData } = current;
       if (JSON.stringify(previousData) === JSON.stringify(currentData)) return;
     }
-    if (!localBoard && !current.historyCounts && !loadingHistoryCounts) {
+    if (previous && previous.session?.id !== current.session?.id) {
+      picks = [];
+      pendingQueue.clear();
+      drafts = {};
+      localStorage.removeItem(draftKey);
+    }
+    // Older versions can still open a room without a session, so adopt that board too.
+    if (!localBoard && !preparingSessions && (!current.sessionsReady || current.open && !current.session)) {
+      preparingSessions = true;
+      prepareSessions(room).catch(toastError).finally(() => { preparingSessions = false; });
+    }
+    sessionButton.textContent = current.session ? '📅 ' + sessionLabel(current.session.startsAt.toMillis()) : '📅 場次';
+    boardNotice.hidden = checkinNotice.hidden = Boolean(current.session) || !current.sessionsReady;
+    history.show(current.session?.id ?? null);
+    sessions.refresh();
+    if (!localBoard && current.session && !current.historyCounts && !loadingHistoryCounts) {
       loadingHistoryCounts = true;
       initializeHistoryCounts(room).catch(toastError).finally(() => { loadingHistoryCounts = false; });
     }
@@ -3581,7 +4002,10 @@ function memberView(room, user) {
     const header = document.querySelector('header');
     if (header.nextElementSibling?.classList.contains('member-tabs')) header.nextElementSibling.replaceWith(tabs);
     else header.after(tabs);
-    page.replaceChildren(...(selectedTab === 'about' ? aboutMe() : liveBoard()));
+    const held = roomData.session && element('p', '📅 ' + sessionLabel(roomData.session.startsAt.toMillis()) +
+      (roomData.session.title ? ' · ' + roomData.session.title : ''));
+    if (held) held.className = 'member-session';
+    page.replaceChildren(...(held ? [held] : []), ...(selectedTab === 'about' ? aboutMe() : liveBoard()));
     if (!connection.paused && promptBinding && slots && binding) {
       promptBinding = false;
       if (!bindingDialog.open) bindingDialog.showModal();

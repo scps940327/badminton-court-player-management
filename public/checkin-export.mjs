@@ -1,17 +1,20 @@
 const encoder = new TextEncoder();
 const xml = value => String(value ?? '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[char]);
 
-export function checkinReport(name, now = new Date()) {
+export function checkinReport(name, now = new Date(), heldAt = now) {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
   }).formatToParts(now);
   const {year, month, day, hour, minute, second} = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  // The report is titled by the session date, which can differ from the export date.
+  const today = `${year}/${month}/${day}`;
+  const held = new Date(heldAt.getTime() + 8 * 3600000).toISOString().slice(0, 10).replaceAll('-', '/');
   const base = name + '－報到紀錄';
   return {
-    filename: base.replace(/[\\/:*?"<>|]/g, '_') + `_${year}${month}${day}_${hour}${minute}${second}`,
-    title: `${base}　${year}/${month}/${day}`,
-    exportedAt: `匯出時間 ${hour}:${minute}:${second}`,
+    filename: base.replace(/[\\/:*?"<>|]/g, '_') + `_${held.replaceAll('/', '')}_${hour}${minute}${second}`,
+    title: `${base}　${held}`,
+    exportedAt: `匯出時間 ${held === today ? '' : today + ' '}${hour}:${minute}:${second}`,
   };
 }
 
