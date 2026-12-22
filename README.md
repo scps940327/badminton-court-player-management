@@ -75,6 +75,19 @@ npm run worker:staging   # 部署測試用 LINE Worker
 npm run worker:prod      # 部署正式 LINE Worker
 ```
 
+### 分支與發佈流程
+
+| 分支 | 對應環境 |
+| --- | --- |
+| `staging` | 測試站 https://badminton-player-stg.web.app |
+| `main` | 正式站 https://badminton-player-management.web.app |
+
+1. 新改動先 commit 到 `staging`，推上 GitHub 後執行 `npm run deploy:staging`（Worker 有改再執行 `npm run worker:staging`）。
+2. 在測試站確認沒問題後，把 `staging` 合併進 `main`：`git checkout main && git merge --ff-only staging && git push`。
+3. 在 `main` 上執行 `npm run deploy:prod`（Worker 有改再執行 `npm run worker:prod`）。
+
+`main` 永遠對應正式站目前的版本，正式站只從 `main` 部署。
+
 ### 第一次建立測試環境
 
 1. 在 Firebase Console 建立專案 `badminton-player-stg`，開啟 Cloud Firestore Standard 預設資料庫及 Authentication 的「匿名登入」。
