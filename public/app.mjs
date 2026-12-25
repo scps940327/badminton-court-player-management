@@ -1,4 +1,4 @@
-import { createDraft, pack, unpack, syncDraft, rebaseDraft, changedPaths } from './local-room.mjs?v=102';
+import { createDraft, pack, unpack, syncDraft, rebaseDraft, changedPaths } from './local-room.mjs?v=103';
 import { replacePending, createMonitor, withDeadline, isNetworkError, backupScope, saveBackup, readBackup, listBackups, removeBackup, clearAccount, localTime } from './offline.mjs?v=102';
 import { parsePlayerInput } from './player-input.mjs';
 import { advanceQueue, planQueuePlacement } from './queue.mjs';
@@ -508,7 +508,7 @@ function listen(ref, next, failure = toastError, options = {}, ids) {
   }, error => {
     if (localBoard || (host && connection.paused)) return;
     if (error.code === 'unavailable') connection.disconnected();
-    else if (error.code === 'permission-denied') connection.fail(error);
+    else if (error.code === 'permission-denied' && !failure.expectsDenial) connection.fail(error);
     failure(error);
   });
   const stop=()=>{unsubscribe?.();watchers.delete(w);subscriptions.delete(stop);};
@@ -3072,7 +3072,7 @@ function hostView(room, user, delegated) {
     }
   }
 
-  // Clears the live session only. The player, the member binding and every match record stay.
+  // Clears the live session only. The player and every match record stay, and a bound member is released.
   async function deletePlayers(ids) {
     if (boardBusy) return;
     const session = current.session?.id;
@@ -3081,7 +3081,7 @@ function hostView(room, user, delegated) {
     const paid = ids.filter(id => checkinDetails.get(id)?.paymentAmount || checkinDetails.get(id)?.paymentMethod)
       .map(id => current.players[id]);
     if (!confirm('要從本場刪除 ' + ids.length + ' 位球員嗎？\n' + names.join('、')
-        + '\n\n本場的報到、繳費與備註會一起刪除，無法復原。對戰紀錄會保留，下一場開團時球員會回到未報到。'
+        + '\n\n本場的報到、繳費與備註會一起刪除，無法復原。已綁定的團員會解除綁定。對戰紀錄會保留，下一場開團時球員會回到未報到。'
         + (paid.length ? '\n\n⚠️ 已登記繳費：' + paid.join('、') : ''))) return;
     boardBusy = true;
     try {
@@ -3095,6 +3095,8 @@ function hostView(room, user, delegated) {
         if (ids.some(id => !Object.hasOwn(data.players, id) || removedFromSession(data, id) || playing(courts, id) || queued.has(id))) {
           throw new Error('球員狀態已變更，請重新選取。');
         }
+        // Offline, syncDraft releases the bindings when the local board reaches the cloud.
+        const bindings = localBoard ? [] : await Promise.all(ids.map(id => tx.get(doc(room, 'slots', id))));
         const playerDetails = { ...data.playerDetails };
         const stats = { ...data.stats };
         for (const id of ids) {
@@ -3103,6 +3105,11 @@ function hostView(room, user, delegated) {
           delete stats[id];
           tx.delete(doc(room, 'memberDetails', id));
           tx.delete(doc(room, 'hostNotes', id));
+        }
+        for (const binding of bindings) {
+          if (!binding.exists()) continue;
+          tx.delete(binding.ref);
+          tx.delete(doc(room, 'claims', binding.data().uid));
         }
         tx.update(room, { playerDetails, stats,
           partners: Object.fromEntries(Object.entries(data.partners || {})
@@ -4242,11 +4249,20 @@ function memberView(room, user) {
     memberHistoryError = false;
     memberHistoryLoading = Boolean(player);
     if (!player || !confirmed) return;
+    // When the host releases the binding, access ends just before the claim update arrives.
+    function unlessReleased(fail) {
+      const handler = error => {
+        if (error.code !== 'permission-denied') return fail(error);
+        setTimeout(() => { if (personalKey === key) fail(error); }, 3000);
+      };
+      handler.expectsDenial = true;
+      return handler;
+    }
     stopDetails = listen(doc(room, 'memberDetails', key), snapshot => {
       if (personalKey !== key) return;
       details = snapshot.data();
       render();
-    });
+    }, unlessReleased(toastError));
     stopHistory = listen(query(collection(room, 'matchHistory'),
       where('filterKeys', 'array-contains', matchFilterKey([key])),
       orderBy('startedAt', 'desc')), snapshot => {
@@ -4255,13 +4271,13 @@ function memberView(room, user) {
       memberHistoryLoading = snapshot.metadata.fromCache && snapshot.empty;
       memberHistoryError = false;
       render();
-    }, error => {
+    }, unlessReleased(error => {
       if (personalKey !== key) return;
       memberHistoryLoading = false;
       memberHistoryError = true;
       toastError(error);
       render();
-    }, { includeMetadataChanges: true });
+    }), { includeMetadataChanges: true });
   }
 
   function syncNotice() {
@@ -4308,6 +4324,7 @@ function memberView(room, user) {
       const previous = existing.data()?.player;
       if (previous === id) return;
       if (target.exists()) throw new Error('這位球員已被綁定，請選擇其他姓名。');
+      if (removedFromSession(latestRoom.data(), id)) throw new Error('這位球員已從本場移除，請選擇其他姓名。');
       if (previous) {
         if (playing(roomCourts(latestRoom.data()), previous)) {
           throw new Error('這位球員還在場上，請等下場後再修改綁定。');
@@ -4339,7 +4356,7 @@ function memberView(room, user) {
     const list = element('div');
     list.className = 'player-grid member-binding';
     if (slots && binding) {
-      for (const [id, name] of Object.entries(roomData.players).sort(([, a], [, b]) => a.localeCompare(b, 'zh-Hant'))) {
+      for (const [id, name] of Object.entries(sessionPlayers(roomData)).sort(([, a], [, b]) => a.localeCompare(b, 'zh-Hant'))) {
         const occupied = slots.has(id);
         const choice = button('', () => chooseBinding(id), occupied);
         const nameLabel = element('span', name);

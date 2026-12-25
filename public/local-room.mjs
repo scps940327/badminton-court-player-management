@@ -118,6 +118,14 @@ export async function syncDraft(tx, draft, reference, Timestamp, now, removed) {
     if (!path.startsWith(root+'/') || !editable.includes(path.split('/')[2])) conflict();
     if (!equal(pack((await tx.get(reference(path))).data()),base[path])) conflict();
   }
+  // Members bound to a player deleted offline are released, as an online delete does.
+  const deleted = data=>Object.keys(data.playerDetails||{}).filter(player=>data.playerDetails[player].attendance==='removed');
+  const before = new Set(deleted(base[root])), bindings = [];
+  for (const player of deleted(work[root])) {
+    if (before.has(player)) continue;
+    const uid = (await tx.get(reference(root+'/slots/'+player))).data()?.uid;
+    if (uid) bindings.push(root+'/slots/'+player,root+'/claims/'+uid);
+  }
   const changes = Object.fromEntries(Object.entries(work[root]).filter(([k,v])=>!equal(base[root][k],v)));
   if ('historyRevision' in changes) changes.historyRevision = (cloud.historyRevision || 0)+1;
   const dropped = Object.fromEntries(Object.keys(base[root]).filter(k=>!Object.hasOwn(work[root],k)).map(k=>[k,removed]));
@@ -126,4 +134,5 @@ export async function syncDraft(tx, draft, reference, Timestamp, now, removed) {
     if (work[path]) tx.set(reference(path),unpack(work[path],Timestamp));
     else tx.delete(reference(path));
   }
+  for (const path of bindings) tx.delete(reference(path));
 }

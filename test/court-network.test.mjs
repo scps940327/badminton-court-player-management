@@ -226,3 +226,15 @@ test('the replaced cloud version is stored before the overwrite starts',async()=
   await assert.rejects(ctx.overwriteCloud({close(){}}),/quota/);
   assert.deepEqual(steps,['confirm']);
 });
+test('syncing an offline delete releases the binding the cloud has for that player',async()=>{
+  const draft=await make(tx=>tx.update(ref(root),{playerDetails:{a:{attendance:'removed'},b:{attendance:'ready'}}}));
+  const db=structuredClone(base);
+  db[at('slots/a')]={uid:'later'};
+  db[at('claims/later')]={player:'a'};
+  db[at('slots/b')]={uid:'other'};
+  await cloud(draft,db);
+  assert.equal(db[at('slots/a')],undefined);
+  assert.equal(db[at('claims/later')],undefined);
+  assert.deepEqual(db[at('slots/b')],{uid:'other'});
+  assert.ok(db[at('matchHistory/old')]);
+});
