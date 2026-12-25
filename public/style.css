@@ -410,3 +410,33 @@ body.backup-mode>main,.backup-mode>nav.member-tabs,.backup-mode header>:not(.syn
 .session-table th,.session-table td{white-space:nowrap;text-align:left}
 .session-table .payment-choices{flex-wrap:nowrap}
 .session-table input[type=number]{width:6rem}
+
+.entry-panel{display:grid;gap:.9rem}
+.entry-start{display:flex;align-items:center;gap:1rem}
+.entry-start h1{margin:0;font-size:1.6rem}
+.entry-start button{margin:0}
+.entry-join{display:flex;align-items:center;gap:.6rem;margin:0;padding:.9rem 0 0;border:0;border-top:1px solid #f0e4ca;border-radius:0}
+.entry-join label{display:flex;align-items:center;gap:.6rem;flex:1;min-width:0;margin:0;white-space:nowrap}
+.entry-join input{min-width:0;flex:1}
+.entry-join button{flex:none;margin:0}
+@media(max-width:520px){
+.entry-join{align-items:flex-end}
+.entry-join label{display:grid;gap:.3rem}
+}
+.session-plan{min-width:0;margin:.8rem 0;padding:.3rem .8rem .7rem;border:1px solid #ecdfc5;border-radius:.7rem}
+.session-plan legend{padding:0 .35rem;font-weight:700}
+.session-when{display:grid;grid-template-columns:1fr 1fr;gap:0 .6rem}
+.session-when label:first-child{grid-column:1/-1}
+.session-when input{min-width:0;padding-inline:.5rem}
+.session-when input::-webkit-calendar-picker-indicator{margin-left:0;padding:0}
+.venue-field{position:relative;margin:.65rem 0}
+.venue-field>label{margin:0}
+.venue-field>small{display:block;margin-top:.25rem;font-size:.8rem;line-height:1.4}
+.venue-options{position:absolute;z-index:5;left:0;right:0;max-height:15rem;overflow-y:auto;margin-top:.2rem;background:#fff;border:1px solid #decba4;border-radius:.55rem;box-shadow:0 6px 18px #56352026}
+.venue-options[hidden]{display:none}
+.venue-options>div{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0 .75rem;min-height:44px;padding:.35rem .8rem;cursor:pointer}
+.venue-options>div+div{border-top:1px solid #f3ead7}
+.venue-options>div:hover,.venue-options>[aria-selected=true]{background:#fbf0d6}
+.level-field{display:grid;gap:.3rem;margin:.65rem 0}
+.level-range{display:flex;align-items:center;gap:.6rem}
+.level-range select{flex:1;min-width:0}

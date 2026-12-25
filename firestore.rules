@@ -133,6 +133,10 @@ service cloud.firestore {
       // Schedules and archived rosters include payments, so members never read them.
       match /sessions/{sessionId} {
         allow read, create, update: if host();
+        // A new room is created together with its first session.
+        allow create: if signedIn() && !exists(/databases/$(database)/documents/rooms/$(roomId))
+          && getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.owner == request.auth.uid
+          && request.resource.data.status == 'planned';
         allow delete: if host() && resource.data.status == 'planned';
       }
       match /alerts/{uid} {

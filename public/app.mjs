@@ -8,7 +8,8 @@ import { getFirestore, connectFirestoreEmulator, waitForPendingWrites, Timestamp
 import { firebaseConfig, useEmulators } from './config.mjs';
 import { checkinReport, csvBytes, excelBlob, downloadReport, printReport } from './checkin-export.mjs?v=100';
 import { priorityForPlayer, summarizeMatches, chooseDoubles } from './auto-pairing.mjs';
-import { taipeiDay, toDateInput, fromDateInput, sessionLabel, weeklyDates, boardDetails, privateDetails, archiveRoster, legacySessions } from './sessions.mjs';
+import { listVenues, searchVenues, rememberVenue } from './venues.mjs?v=101';
+import { taipeiDay, toDateInput, fromDateInput, sessionLabel, sessionTimeLabel, sessionTimes, nextSessionTimes, sessionPlan, levelLabel, highestLevel, weeklyDates, boardDetails, privateDetails, archiveRoster, legacySessions } from './sessions.mjs?v=101';
 import { lineConfig } from './line-config.mjs';
 import { lineEnabled, lineCallback, isLineAccount, pendingLineSession, beginLineLogin, exchangeLineLogin, finishLineSession } from './line-login.mjs';
 
@@ -674,6 +675,150 @@ function roomNameDialog(heading, submitLabel, save, extraFields = []) {
   } };
 }
 
+const usedVenuesKey = 'badminton.venues';
+let venueList;
+
+function usedVenues() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(usedVenuesKey));
+    return Array.isArray(saved) ? saved.filter(name => typeof name === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+// The list is only a shortcut. Any venue can be typed, also when the list fails to load.
+function loadVenues() {
+  venueList ??= fetch('./venues.json?v=1').then(response => {
+    if (!response.ok) throw new Error(String(response.status));
+    return response.json();
+  }).then(listVenues).catch(() => { venueList = undefined; return []; });
+  return venueList;
+}
+
+let venueFieldCount = 0;
+
+function venueField(value) {
+  const id = 'venue-options-' + ++venueFieldCount;
+  const input = element('input');
+  input.maxLength = 60;
+  input.placeholder = '輸入場館名稱或地區，例如：大安 運動中心';
+  input.autocomplete = 'off';
+  input.value = value || '';
+  input.setAttribute('role', 'combobox');
+  input.setAttribute('aria-autocomplete', 'list');
+  input.setAttribute('aria-controls', id);
+  const options = element('div');
+  options.id = id;
+  options.className = 'venue-options';
+  options.setAttribute('role', 'listbox');
+  options.setAttribute('aria-label', '場地建議');
+  let active = -1;
+
+  function close() {
+    active = -1;
+    options.hidden = true;
+    options.replaceChildren();
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
+  function choose(name) {
+    input.value = name;
+    close();
+  }
+  function highlight(index) {
+    active = index;
+    [...options.children].forEach((option, at) => option.setAttribute('aria-selected', String(at === index)));
+    input.setAttribute('aria-activedescendant', options.children[index].id);
+    options.children[index].scrollIntoView({ block: 'nearest' });
+  }
+  async function suggest() {
+    const text = input.value;
+    const venues = await loadVenues();
+    if (text !== input.value || document.activeElement !== input) return;
+    const used = listVenues({ areas: { 用過的場地: usedVenues() } });
+    const own = text.trim() ? searchVenues(used, text, 3) : used.slice(0, 5);
+    const names = new Set(own.map(venue => venue.name));
+    const found = [...own, ...searchVenues(venues, text).filter(venue => !names.has(venue.name))].slice(0, 8);
+    close();
+    if (!found.length || found.length === 1 && found[0].name === text) return;
+    options.replaceChildren(...found.map(({ name, area }, index) => {
+      const option = element('div', '', element('span', name), element('small', area));
+      option.id = id + '-' + index;
+      option.setAttribute('role', 'option');
+      option.setAttribute('aria-selected', 'false');
+      // Keep the focus in the field, so the list is still there when the tap ends.
+      option.onpointerdown = event => event.preventDefault();
+      option.onmousedown = event => event.preventDefault();
+      option.onclick = event => { event.preventDefault(); choose(name); };
+      return option;
+    }));
+    options.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+  }
+  input.oninput = input.onfocus = () => { suggest().catch(toastError); };
+  input.onblur = close;
+  input.onkeydown = event => {
+    if (options.hidden || event.isComposing) return;
+    const last = options.children.length - 1;
+    if (event.key === 'ArrowDown') highlight(active >= last ? 0 : active + 1);
+    else if (event.key === 'ArrowUp') highlight(active <= 0 ? last : active - 1);
+    else if (event.key === 'Enter' && active >= 0) options.children[active].click();
+    else if (event.key === 'Escape') close();
+    else return;
+    event.preventDefault();
+  };
+  close();
+  const node = element('div', '', field('場地', input), options,
+    element('small', '建議清單來自運動部「全國運動場館資訊網」。找不到時可以直接輸入。'));
+  node.className = 'venue-field';
+  return { node, input };
+}
+
+// Date, time, venue and level of one session. Used when creating a room and in 場次.
+function sessionFields(session) {
+  const times = session ? { startsAt: session.startsAt.toMillis(), endsAt: session.endsAt?.toMillis() } : nextSessionTimes(Date.now());
+  function timeInput(type, value) {
+    const input = element('input');
+    input.type = type;
+    input.value = value;
+    return input;
+  }
+  const [day, startTime] = toDateInput(times.startsAt).split('T');
+  const date = timeInput('date', day);
+  const start = timeInput('time', startTime);
+  const end = timeInput('time', times.endsAt ? toDateInput(times.endsAt).slice(11) : '');
+  date.required = start.required = true;
+  const venue = venueField(session?.venue);
+  function levelSelect(label, value) {
+    const select = element('select', '', ...Array.from({ length: highestLevel + 1 }, (_, level) => {
+      const option = element('option', String(level));
+      option.value = String(level);
+      return option;
+    }));
+    select.value = String(value);
+    select.setAttribute('aria-label', label);
+    return select;
+  }
+  const lowest = levelSelect('程度下限', session?.levelMin ?? 0);
+  const highest = levelSelect('程度上限', session?.levelMax ?? highestLevel);
+  lowest.onchange = () => { if (Number(lowest.value) > Number(highest.value)) highest.value = lowest.value; };
+  highest.onchange = () => { if (Number(highest.value) < Number(lowest.value)) lowest.value = highest.value; };
+  const when = element('div', '', field('開團日期', date), field('開始時間', start), field('結束時間', end));
+  when.className = 'session-when';
+  const range = element('div', '', lowest, element('span', '～'), highest);
+  range.className = 'level-range';
+  const level = element('div', '', element('span', '程度（0～18）'), range);
+  level.className = 'level-field';
+  return { nodes: [when, venue.node, level], read() {
+    const { startsAt, endsAt } = sessionTimes(date.value, start.value, end.value);
+    return { startsAt: Timestamp.fromMillis(startsAt), endsAt: endsAt && Timestamp.fromMillis(endsAt),
+      venue: venue.input.value.trim() || null, levelMin: Number(lowest.value), levelMax: Number(highest.value) };
+  }, saved() {
+    localStorage.setItem(usedVenuesKey, JSON.stringify(rememberVenue(usedVenues(), venue.input.value.trim())));
+  } };
+}
+
 const joinAlphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 
 function randomJoinCode() {
@@ -725,7 +870,8 @@ async function enterByCode(input, user) {
 
 function roomEntry(user) {
   rememberTab(null);
-  title.textContent = '房間入口';
+  title.textContent = '';
+  title.hidden = true;
   const code = element('input');
   code.required = true;
   code.autocomplete = 'off';
@@ -816,11 +962,14 @@ function roomEntry(user) {
     cloudRooms = new Map(snapshot.docs.map(entry => [entry.id, entry.data()]));
     renderRecentRooms();
   }, toastError, { includeMetadataChanges: true });
-  let newRoom, newJoinCode;
+  let newRoom, newJoinCode, plan;
+  const planBox = element('fieldset');
+  planBox.className = 'session-plan';
   const createDialog = roomNameDialog('建立房間', '建立房間', async name => {
     const room = newRoom;
     const joinCode = newJoinCode;
     const hostCode = crypto.randomUUID().replaceAll('-', '');
+    const session = plan.read();
     await runTransaction(store, async tx => {
       const alias = doc(store, 'joinCodes', joinCode);
       if ((await tx.get(alias)).exists()) throw new Error('房間代碼已被使用，請重新開啟建立房間視窗。');
@@ -839,20 +988,29 @@ function roomEntry(user) {
       });
       tx.set(alias, { room: room.id });
       tx.set(doc(store, 'hostCodes', hostCode), { room: room.id });
+      tx.set(doc(collection(room, 'sessions')), { title: '', ...session, status: 'planned' });
     });
+    plan.saved();
     rememberRoom(room.id, hostCode);
-  });
+  }, [planBox]);
   const account = lineAccountControl(user);
   document.querySelector('header').classList.add('entry-header');
   document.querySelector('#mode').replaceChildren(...(account ? [account] : []));
+  const start = element('div', '', element('h1', '去開團'), button('建立房間', () => {
+    newRoom = doc(collection(store, 'rooms'));
+    newJoinCode = randomJoinCode();
+    plan = sessionFields();
+    planBox.replaceChildren(element('legend', '場次'), ...plan.nodes);
+    createDialog.open(roomName(newRoom.id, { joinCode: newJoinCode }));
+  }));
+  start.className = 'entry-start';
+  const join = form('進入房間', [field('房間代碼/團主代碼', code)], () => enterByCode(code.value, user));
+  join.className = 'entry-join';
+  const entrance = element('section', '', start, join);
+  entrance.className = 'entry-panel';
   content.replaceChildren(
-    button('建立房間', () => {
-      newRoom = doc(collection(store, 'rooms'));
-      newJoinCode = randomJoinCode();
-      createDialog.open(roomName(newRoom.id, { joinCode: newJoinCode }));
-    }),
+    entrance,
     createDialog.dialog,
-    form('進入房間', [field('房間代碼或團主代碼', code)], () => enterByCode(code.value, user)),
     retention, recent,
   );
 }
@@ -1612,7 +1770,7 @@ async function startSession(room, id) {
     const roster = session.roster || {};
     const openedAt = session.openedAt || serverTimestamp();
     tx.update(room, {
-      session: { id, title: session.title || '', startsAt: session.startsAt, openedAt },
+      session: { id, title: session.title || '', ...sessionPlan(session), openedAt },
       open: true, stats: {}, scheduleOpenedAt: serverTimestamp(),
       playerDetails: boardDetails(data, roster), queueDrafts: emptyQueues(data), activePlayers: [],
       historyCounts: reopening ? null : {},
@@ -1663,56 +1821,60 @@ function sessionManager(room, getRoom, settle) {
 
   const nameOf = item => sessionLabel(item.startsAt.toMillis()) + (item.title ? ' · ' + item.title : '');
 
-  function scheduleFields(startsAt, value = '') {
-    const when = element('input');
-    when.type = 'datetime-local';
-    when.required = true;
-    when.value = toDateInput(startsAt);
+  function scheduleFields(item) {
+    const plan = sessionFields(item);
     const name = element('input');
     name.maxLength = 40;
     name.placeholder = '例如：週六晚場';
-    name.value = value;
-    return { when, name, fields: [field('日期時間（台北）', when), field('名稱（選填）', name)] };
+    name.value = item?.title || '';
+    return { plan, name, fields: [...plan.nodes, field('名稱（選填）', name)] };
   }
 
-  const nextHour = () => Math.ceil(Date.now() / 3600000) * 3600000;
-  const { when, name, fields } = scheduleFields(nextHour());
   const repeat = element('select');
   for (let count = 1; count <= 12; count++) {
     const option = element('option', count === 1 ? '只建立這一場' : '每週一場，共 ' + count + ' 場');
     option.value = String(count);
     repeat.append(option);
   }
-  const creator = element('details', '', element('summary', '新增場次'), form('建立場次', [...fields, field('重複', repeat)], async () => {
-    requireSessionNetwork();
-    const dates = weeklyDates(fromDateInput(when.value), Number(repeat.value));
-    const entries = dates.map(date => [doc(collection(room, 'sessions')), {
-      title: name.value.trim(), startsAt: Timestamp.fromMillis(date), status: 'planned',
-    }]);
-    await runTransaction(store, async tx => {
-      for (const [ref, value] of entries) tx.set(ref, value);
-    });
+  const creator = element('details');
+  function resetCreator() {
+    const { plan, name, fields } = scheduleFields();
     repeat.value = '1';
-    creator.open = false;
-    toast('已建立 ' + entries.length + ' 個場次。');
-  }));
+    creator.replaceChildren(element('summary', '新增場次'), form('建立場次', [...fields, field('重複', repeat)], async () => {
+      requireSessionNetwork();
+      const value = plan.read();
+      const length = value.endsAt && value.endsAt.toMillis() - value.startsAt.toMillis();
+      const dates = weeklyDates(value.startsAt.toMillis(), Number(repeat.value));
+      const entries = dates.map(date => [doc(collection(room, 'sessions')), {
+        title: name.value.trim(), ...value, startsAt: Timestamp.fromMillis(date),
+        endsAt: length && Timestamp.fromMillis(date + length), status: 'planned',
+      }]);
+      await runTransaction(store, async tx => {
+        for (const [ref, value] of entries) tx.set(ref, value);
+      });
+      plan.saved();
+      repeat.value = '1';
+      creator.open = false;
+      toast('已建立 ' + entries.length + ' 個場次。');
+    }));
+  }
   dialog.append(dialogHeading('場次', dialog), list, creator);
   dialog.addEventListener('close', () => { stop?.(); stop = items = undefined; });
 
   function edit(item) {
-    const { when, name, fields } = scheduleFields(item.startsAt.toMillis(), item.title);
+    const { plan, name, fields } = scheduleFields(item);
     editor.replaceChildren(dialogHeading('編輯場次', editor), form('儲存場次', fields, async () => {
       requireSessionNetwork();
-      const startsAt = Timestamp.fromMillis(fromDateInput(when.value));
-      const title = name.value.trim();
+      const value = { ...plan.read(), title: name.value.trim() };
       await runTransaction(store, async tx => {
         const target = doc(room, 'sessions', item.id);
         const [data, saved] = await Promise.all([tx.get(room), tx.get(target)]);
         if (!saved.exists()) throw new Error('這個場次已被刪除。');
-        tx.update(target, { startsAt, title });
+        tx.update(target, value);
         const live = data.data().session;
-        if (live?.id === item.id) tx.update(room, { session: { ...live, startsAt, title } });
+        if (live?.id === item.id) tx.update(room, { session: { ...live, ...value } });
       });
+      plan.saved();
       editor.close();
     }));
     editor.showModal();
@@ -1830,8 +1992,10 @@ function sessionManager(room, getRoom, settle) {
   }
 
   function row(item, live, ...actions) {
-    const info = element('div', '', element('strong', sessionLabel(item.startsAt.toMillis())));
+    const info = element('div', '', element('strong', sessionTimeLabel(item)));
     if (item.title) info.append(element('span', item.title));
+    const place = [item.venue, levelLabel(item)].filter(Boolean).join(' · ');
+    if (place) info.append(element('span', place));
     if (live) info.append(element('small', getRoom().open ? '進行中' : '已暫停'));
     const controls = element('div', '', ...actions);
     controls.className = 'session-actions';
@@ -1872,7 +2036,7 @@ function sessionManager(room, getRoom, settle) {
     refresh,
     open() {
       if (dialog.open) return;
-      when.value = toDateInput(nextHour());
+      resetCreator();
       dialog.showModal();
       refresh();
       if (localBoard || connection.paused) return;
@@ -4049,8 +4213,8 @@ function memberView(room, user) {
     const header = document.querySelector('header');
     if (header.nextElementSibling?.classList.contains('member-tabs')) header.nextElementSibling.replaceWith(tabs);
     else header.after(tabs);
-    const held = roomData.session && element('p', '📅 ' + sessionLabel(roomData.session.startsAt.toMillis()) +
-      (roomData.session.title ? ' · ' + roomData.session.title : ''));
+    const held = roomData.session && element('p', '📅 ' + [sessionTimeLabel(roomData.session),
+      roomData.session.title, roomData.session.venue, levelLabel(roomData.session)].filter(Boolean).join(' · '));
     if (held) held.className = 'member-session';
     page.replaceChildren(...(held ? [held] : []), ...(selectedTab === 'about' ? aboutMe() : liveBoard()));
     if (!connection.paused && promptBinding && slots && binding) {

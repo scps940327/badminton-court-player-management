@@ -25,6 +25,41 @@ export function sessionLabel(milliseconds) {
     '（' + '日一二三四五六'[local.getUTCDay()] + '）' + local.toISOString().slice(11, 16);
 }
 
+export const highestLevel = 18;
+
+// An end time before the start time belongs to the next morning.
+export function sessionTimes(day, start, end) {
+  const startsAt = fromDateInput(day + 'T' + start);
+  if (!end) return { startsAt, endsAt: null };
+  const endsAt = fromDateInput(day + 'T' + end);
+  if (endsAt === startsAt) throw new Error('結束時間不能和開始時間相同。');
+  return { startsAt, endsAt: endsAt < startsAt ? endsAt + 24 * 60 * 60 * 1000 : endsAt };
+}
+
+// Default for a new session: today, from the next full hour, for two hours.
+export function nextSessionTimes(now) {
+  const hour = 60 * 60 * 1000;
+  const next = Math.ceil(now / hour) * hour;
+  const startsAt = taipeiDay(next) === taipeiDay(now) ? next : next - hour;
+  return { startsAt, endsAt: startsAt + 2 * hour };
+}
+
+export function levelLabel({ levelMin, levelMax }) {
+  if (levelMin == null || levelMax == null) return '';
+  if (levelMin === 0 && levelMax === highestLevel) return '程度不限';
+  return '程度 ' + (levelMin === levelMax ? levelMin : levelMin + '～' + levelMax);
+}
+
+export function sessionTimeLabel({ startsAt, endsAt }) {
+  return sessionLabel(startsAt.toMillis()) + (endsAt ? '～' + toDateInput(endsAt.toMillis()).slice(11) : '');
+}
+
+// The live room carries a copy of the schedule, because members cannot read sessions.
+export function sessionPlan(session) {
+  return Object.fromEntries(['startsAt', 'endsAt', 'venue', 'levelMin', 'levelMax']
+    .map(key => [key, session[key] ?? null]));
+}
+
 export function weeklyDates(first, count) {
   return Array.from({ length: count }, (_, index) => first + index * week);
 }
