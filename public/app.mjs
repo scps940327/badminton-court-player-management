@@ -157,8 +157,17 @@ const subscriptions = new Set();
 
 const checkinHeaders = ['球員', '付款方式', '付款金額（NT$）', '報到時間', '已報到'];
 
+// A player deleted from the live session stays in the room and returns with the next session.
+function removedFromSession(data, id) {
+  return data.playerDetails?.[id]?.attendance === 'removed';
+}
+
+function sessionPlayers(data) {
+  return Object.fromEntries(Object.entries(data.players).filter(([id]) => !removedFromSession(data, id)));
+}
+
 function orderedCheckin(data) {
-  const names = Object.entries(data.players).sort(([, a], [, b]) => a.localeCompare(b, 'zh-Hant'));
+  const names = Object.entries(sessionPlayers(data)).sort(([, a], [, b]) => a.localeCompare(b, 'zh-Hant'));
   const ids = new Set(names.map(([id]) => id));
   const ordered = [...new Set(Array.isArray(data.checkinOrder) ? data.checkinOrder : [])].filter(id => ids.delete(id));
   return [...ordered, ...names.map(([id]) => id).filter(id => ids.has(id))];
@@ -1797,7 +1806,7 @@ async function endSession(room, id) {
     // Replaces the archived roster as a whole, so values cleared after reopening stay cleared.
     tx.set(target, {
       ...previous, status: 'ended', endedAt: serverTimestamp(), order: orderedCheckin(data),
-      roster: archiveRoster(data, details, attendanceOf),
+      roster: archiveRoster({ ...data, players: sessionPlayers(data) }, details, attendanceOf),
     });
     tx.update(room, {
       session: null, open: false, stats: {}, playerDetails: boardDetails(data),
@@ -2245,7 +2254,12 @@ function hostView(room, user, delegated) {
       await runTransaction(store, async tx => {
         const { players, playerDetails } = (await tx.get(room)).data();
         const existing = new Set(Object.values(players));
-        const fresh = additions.filter(([, name]) => !existing.has(name));
+        // Adding a player deleted from this session brings the same player back.
+        const removed = new Map(Object.entries(players).filter(([id]) => playerDetails?.[id]?.attendance === 'removed')
+          .map(([id, name]) => [name, id]));
+        const fresh = additions.filter(([, name]) => !existing.has(name) || removed.has(name))
+          .map(([id, name, strength]) => removed.has(name)
+            ? [removed.get(name), name, strength || playerDetails[removed.get(name)].strength || 0] : [id, name, strength]);
         if (!fresh.length) throw new Error('這些球員已在名單內。');
         const details = Object.fromEntries(fresh.map(([id, , strength]) => [id, { strength, attendance: group, ...(group === 'ready' ? { scheduleJoinedAt: serverTimestamp() } : {}) }]));
         tx.update(room, {
@@ -2380,6 +2394,9 @@ function hostView(room, user, delegated) {
     const courts = roomCourts(current);
     for (const id of Object.keys(drafts)) {
       if (id.startsWith('queue-') ? !pendingQueue.has(id) || !queueIds.includes(id) : !Object.hasOwn(courts, id)) delete drafts[id];
+      else if (drafts[id].some(player => player && removedFromSession(current, player))) {
+        drafts[id] = drafts[id].map(player => player && !removedFromSession(current, player) ? player : null);
+      }
     }
     for (const id of queueIds) {
       if (!pendingQueue.has(id) && current.queueDrafts[id]) drafts[id] = current.queueDrafts[id];
@@ -2400,6 +2417,7 @@ function hostView(room, user, delegated) {
             const lineups = { ...data.queueDrafts, ...Object.fromEntries(edits) };
             const assigned = ids.flatMap(id => lineups[id] || []).filter(Boolean);
             if (new Set(assigned).size !== assigned.length) throw new Error('球員已在另一組預排，請重新安排。');
+            if (assigned.some(id => removedFromSession(data, id))) throw new Error('球員已從本場刪除，請重新安排。');
             tx.update(room, Object.fromEntries(edits.map(([id, lineup]) => ['queueDrafts.' + id, lineup])));
           });
         } catch (error) {
@@ -2996,6 +3014,49 @@ function hostView(room, user, delegated) {
     }
   }
 
+  // Clears the live session only. The player, the member binding and every match record stay.
+  async function deletePlayers(ids) {
+    if (boardBusy) return;
+    const session = current.session?.id;
+    if (!session) throw new Error('目前沒有進行中的場次，請開團後再刪除本場的球員。');
+    const names = ids.map(id => current.players[id]);
+    const paid = ids.filter(id => checkinDetails.get(id)?.paymentAmount || checkinDetails.get(id)?.paymentMethod)
+      .map(id => current.players[id]);
+    if (!confirm('要從本場刪除 ' + ids.length + ' 位球員嗎？\n' + names.join('、')
+        + '\n\n本場的報到與繳費紀錄會一起刪除，無法復原。對戰紀錄會保留，下一場開團時球員會回到未報到。'
+        + (paid.length ? '\n\n⚠️ 已登記繳費：' + paid.join('、') : ''))) return;
+    boardBusy = true;
+    try {
+      await queueInitializing;
+      await queueWrite;
+      await runTransaction(store, async tx => {
+        const data = (await tx.get(room)).data();
+        if (data.session?.id !== session) throw new Error('場次已變更，請重新選取。');
+        const courts = roomCourts(data);
+        const queued = new Set(allQueueIds(data).flatMap(key => data.queueDrafts?.[key] || []));
+        if (ids.some(id => !Object.hasOwn(data.players, id) || removedFromSession(data, id) || playing(courts, id) || queued.has(id))) {
+          throw new Error('球員狀態已變更，請重新選取。');
+        }
+        const playerDetails = { ...data.playerDetails };
+        const stats = { ...data.stats };
+        for (const id of ids) {
+          const { scheduleJoinedAt, ...details } = playerDetails[id] || {};
+          playerDetails[id] = { ...details, attendance: 'removed' };
+          delete stats[id];
+          tx.delete(doc(room, 'memberDetails', id));
+        }
+        tx.update(room, { playerDetails, stats,
+          partners: Object.fromEntries(Object.entries(data.partners || {})
+            .filter(([id, partner]) => !ids.includes(id) && !ids.includes(partner))) });
+      });
+      picks = picks.filter(seat => !ids.includes(seat.id));
+      renderBoard();
+      toast('已從本場刪除 ' + ids.length + ' 位球員。');
+    } finally {
+      boardBusy = false;
+    }
+  }
+
   async function updatePair(ids, unbind) {
     if (boardBusy) return;
     boardBusy = true;
@@ -3048,6 +3109,7 @@ function hostView(room, user, delegated) {
       const grid = element('div');
       grid.className = 'player-grid';
       const tiles = new Map();
+      const tileIds = new Set(players.map(([id]) => id));
       for (const [id, name] of players) {
         const state = playerState(id);
         const seat = { id };
@@ -3088,6 +3150,13 @@ function hostView(room, user, delegated) {
         heading.append(down);
       } else if (pickedGroup && pickedGroup !== 'ready' && group === pickedGroup) {
         heading.append(iconButton('↑', '移到備戰區', () => moveAttendance(picked, group, 'ready')));
+      }
+      const chosen = picks.filter(seat => !seat.court && tileIds.has(seat.id)).map(seat => seat.id);
+      if (chosen.length) {
+        const remove = button('刪除 ' + chosen.length, () => deletePlayers(chosen), true);
+        remove.className = 'delete-players';
+        remove.setAttribute('aria-label', '刪除' + label + '已選的 ' + chosen.length + ' 位球員');
+        heading.append(remove);
       }
       const block = element('div', '', heading, grid);
       block.className = 'player-group';
@@ -3792,7 +3861,7 @@ function hostView(room, user, delegated) {
       if (body.children[index] !== row) body.insertBefore(row, body.children[index] || null);
     }
     for (const [id, entry] of checkinRows) {
-      if (!Object.hasOwn(current.players, id)) {
+      if (!Object.hasOwn(current.players, id) || removedFromSession(current, id)) {
         entry.row.remove();
         checkinRows.delete(id);
       }
@@ -3813,7 +3882,7 @@ function hostView(room, user, delegated) {
         return match?.matchId === seat.match && match.teams[seat.index] === seat.id;
       }
       if (seat.court) return (Object.hasOwn(courts, seat.court) || allQueueIds(current).includes(seat.court)) && drafts[seat.court]?.[seat.index] === seat.id;
-      return Object.hasOwn(current.players, seat.id);
+      return Object.hasOwn(current.players, seat.id) && !removedFromSession(current, seat.id);
     });
     history.select(picks.map(seat => seat.id));
     renderRoster();

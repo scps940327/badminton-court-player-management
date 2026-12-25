@@ -141,6 +141,10 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .player-group-heading{display:flex;align-items:center;justify-content:space-between;gap:.5rem}
 .player-group-heading button{margin:0;min-width:44px;padding:.15rem .5rem;background:#f9e5b6;color:#77591c;font-size:1.25rem}
 
+.player-group-heading{flex-wrap:wrap}
+.player-group-heading h3{margin-right:auto}
+.player-group-heading .delete-players{min-height:36px;background:#8f3929;color:#fff;font-size:.875rem}
+
 .match-clock.is-overtime{background:#fce2d8;color:#923722}
 
 .player-groups{display:grid;gap:.55rem}

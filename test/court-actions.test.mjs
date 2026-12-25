@@ -92,3 +92,33 @@ test('mouse left click waits, double click only places once, right click ignored
   assert.equal(timer,null);
   assert.deepEqual(calls,[['q',0,true],['q',0,true,true]]);
 });
+
+test('batch delete clears only the live session and refuses queued players',async()=>{
+  const data={session:{id:'s1'},players:{a:'A',b:'B',c:'C'},stats:{a:{waited:1},c:{waited:2}},
+    playerDetails:{a:{strength:9,attendance:'ready',scheduleJoinedAt:1},c:{strength:5}},partners:{b:'c',c:'b'},queueDrafts:{q:[]}};
+  let update, removed=[], asked=[], answer=true;
+  const ctx=vm.createContext({boardBusy:false,queueInitializing:null,queueWrite:null,store:{},room:'room',current:data,
+    checkinDetails:new Map([['a',{paymentAmount:200}]]),picks:[{id:'a'},{id:'b'},{id:'c'}],
+    confirm:text=>{asked.push(text);return answer;},toast(){},roomCourts:()=>({}),playing:()=>false,allQueueIds:()=>['q'],renderBoard(){},
+    doc:(_,...path)=>path.join('/'),
+    runTransaction:async(_,fn)=>fn({get:async()=>({data:()=>data}),update:(_,value)=>{update=value;},delete:ref=>removed.push(ref)})});
+  vm.runInContext(section('function removedFromSession(','function downloadCheckin(')+section('  async function deletePlayers(', '  async function updatePair('),ctx);
+  answer=false;
+  await ctx.deletePlayers(['a','b']);
+  assert.equal(update,undefined);
+  answer=true;
+  await ctx.deletePlayers(['a','b']);
+  assert.match(asked.at(-1),/2 位球員[^]*已登記繳費：A$/);
+  assert.deepEqual(JSON.parse(JSON.stringify(update)),{stats:{c:{waited:2}},partners:{},
+    playerDetails:{a:{strength:9,attendance:'removed'},b:{attendance:'removed'},c:{strength:5}}});
+  assert.deepEqual(removed,['memberDetails/a','memberDetails/b']);
+  assert.deepEqual(ctx.picks.map(seat=>seat.id),['c']);
+  const after={...data,...update,checkinOrder:['b','c']};
+  assert.deepEqual([...ctx.orderedCheckin(after)],['c']);
+  assert.deepEqual({...ctx.sessionPlayers(after)},{c:'C'});
+  update=undefined; data.queueDrafts.q=['b'];
+  await assert.rejects(ctx.deletePlayers(['a','b']),/狀態已變更/);
+  data.session=null;
+  await assert.rejects(ctx.deletePlayers(['a']),/沒有進行中的場次/);
+  assert.equal(update,undefined);
+});
