@@ -160,6 +160,9 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 dialog form{margin:.5rem 0;padding:.65rem}
 
 .toast{position:fixed;inset:1rem 1rem auto auto;z-index:1000;max-width:min(23rem,calc(100vw - 2rem));width:max-content;margin:0;padding:.65rem .9rem .75rem;border:1px solid #e5cd96;border-radius:.65rem;overflow:hidden;box-shadow:0 5px 20px #50311b32;background:#fff6e7;color:#77551a;overflow-wrap:anywhere;text-align:left}
+.waiting-notice{position:fixed;inset:auto 0 max(1rem,env(safe-area-inset-bottom)) 0;z-index:1000;width:max-content;max-width:calc(100vw - 2rem);box-sizing:border-box;margin:0 auto;padding:.65rem 1rem;border:1px solid #e5cd96;border-radius:.65rem;box-shadow:0 5px 20px #50311b32;background:#fff6e7;color:#77551a;font-weight:600;pointer-events:none}
+.waiting-notice::before{content:"";display:inline-block;width:1em;height:1em;box-sizing:border-box;margin-right:.5rem;vertical-align:-.15em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:sync-spin .8s linear infinite}
+@media(prefers-reduced-motion:reduce){.waiting-notice::before{animation:none}}
 .toast-error{background:#fff7f3;border-color:#d8a79a;color:#862f1e}
 .toast-progress{position:absolute;inset:auto 0 0;height:4px;background:currentColor;transform-origin:left;animation:toast-progress var(--toast-duration) linear forwards}
 @keyframes toast-progress{from{transform:scaleX(1)}to{transform:scaleX(0)}}

@@ -33,6 +33,28 @@ function element(tag, text, ...children) {
   return node;
 }
 
+// The board ignores taps while an operation waits for the cloud, so say so once it takes a while.
+let waiting = 0, waitingTimer, waitingNotice;
+function noteWaiting() {
+  if (!waiting++) waitingTimer = setTimeout(() => {
+    waitingNotice = element('div', '等待網路回應中，請稍候…');
+    waitingNotice.className = 'waiting-notice';
+    waitingNotice.setAttribute('role', 'status');
+    document.body.append(waitingNotice);
+    // The top layer keeps the notice above open dialogs.
+    if (typeof waitingNotice.showPopover === 'function') {
+      waitingNotice.setAttribute('popover', 'manual');
+      waitingNotice.showPopover();
+    }
+  }, 1000);
+  return () => {
+    if (--waiting) return;
+    clearTimeout(waitingTimer);
+    waitingNotice?.remove();
+    waitingNotice = undefined;
+  };
+}
+
 let visibleToast;
 let toastExpiry;
 
@@ -204,6 +226,7 @@ const serverTimestamp = () => localBoard ? Timestamp.now() : cloudTime();
 // it settles, so reconnect waits for it and syncDraft compares the cloud with the local baseline.
 async function bounded(job) {
   if (member || !roomId) return job;
+  const settled = noteWaiting();
   try { return await withDeadline(job,8000); }
   catch(error) {
     if (!isNetworkError(error)) throw error;
@@ -211,7 +234,7 @@ async function bounded(job) {
     await opening;
     throw new Error(localBoard ? '網路沒有回應，已切換為本機排點。請先確認剛才的操作是否生效，再重試。'
       : '網路沒有回應，請確認剛才的操作是否生效後再試。');
-  }
+  } finally { settled(); }
 }
 async function runTransaction(db,work) {
   if (connection.paused) await opening;

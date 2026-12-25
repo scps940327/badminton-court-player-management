@@ -60,7 +60,11 @@ test('hidden pages, member pages and the entry page never poll',async t=>{
 
 function app(connection) {
   const ctx=vm.createContext({connection,withDeadline,isNetworkError,member:false,roomId:'demo',Error,
-    opening:undefined,localBoard:undefined,firebaseTransaction:null});
+    opening:undefined,localBoard:undefined,firebaseTransaction:null,notices:[],
+    setTimeout:(...args)=>setTimeout(...args),clearTimeout:timer=>clearTimeout(timer),
+    element:(_,text)=>({text,setAttribute(){},remove(){ctx.notices.splice(ctx.notices.indexOf(this),1);}}),
+    document:{body:{append:node=>ctx.notices.push(node)}}});
+  vm.runInContext(section('let waiting = 0','let visibleToast'),ctx);
   vm.runInContext(section('async function bounded(','async function setDoc('),ctx);
   return ctx;
 }
@@ -77,10 +81,15 @@ test('a silent write frees the board after 8 seconds and sync waits for the late
   ctx.firebaseTransaction=(_,work)=>work({}).then(()=>new Promise((resolve,reject)=>{commit={resolve,reject};}));
   const outcome=assert.rejects(ctx.runTransaction({},async()=>'cloud'),/^Error: 網路沒有回應，已切換為本機排點。/);
   await flush();
-  t.mock.timers.tick(7999); await flush();
+  t.mock.timers.tick(999); await flush();
+  assert.equal(ctx.notices.length,0);
+  t.mock.timers.tick(1); await flush();
+  assert.match(ctx.notices[0].text,/等待網路回應/);
+  t.mock.timers.tick(6999); await flush();
   assert.equal(connection.paused,false);
   t.mock.timers.tick(1); await flush();
   await outcome;
+  assert.equal(ctx.notices.length,0);
   assert.equal(connection.paused,true);
   assert.equal(await ctx.runTransaction({},async()=>'cloud'),'local');
   // The network is back, but the abandoned commit is still open.
