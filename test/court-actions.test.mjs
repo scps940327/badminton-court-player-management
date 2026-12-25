@@ -111,7 +111,7 @@ test('batch delete clears only the live session and refuses queued players',asyn
   assert.match(asked.at(-1),/2 位球員[^]*已登記繳費：A$/);
   assert.deepEqual(JSON.parse(JSON.stringify(update)),{stats:{c:{waited:2}},partners:{},
     playerDetails:{a:{strength:9,attendance:'removed'},b:{attendance:'removed'},c:{strength:5}}});
-  assert.deepEqual(removed,['memberDetails/a','memberDetails/b']);
+  assert.deepEqual(removed,['memberDetails/a','hostNotes/a','memberDetails/b','hostNotes/b']);
   assert.deepEqual(ctx.picks.map(seat=>seat.id),['c']);
   const after={...data,...update,checkinOrder:['b','c']};
   assert.deepEqual([...ctx.orderedCheckin(after)],['c']);
@@ -121,4 +121,23 @@ test('batch delete clears only the live session and refuses queued players',asyn
   data.session=null;
   await assert.rejects(ctx.deletePlayers(['a']),/沒有進行中的場次/);
   assert.equal(update,undefined);
+});
+
+test('removing the last player cancels the match without a record; a remaining player keeps the timer',async()=>{
+  const match={matchId:'m',startedAt:123,teams:['a','b',null,null],recipients:['u',null,null,null],notified:true};
+  let data={open:true,session:{id:'s'},players:{a:'A',b:'B'},stats:{},courts:{x:{label:'1',order:0,match}}};
+  const updates=[], deleted=[], sets=[];
+  const ctx=vm.createContext({store:{},localBoard:null,crypto,serverTimestamp:()=>'now',doc:(_,...path)=>path.join('/'),
+    partnerOf:()=>null,attendanceOf:()=>'ready',writeAlerts(){},boundRecipients:async(_,__,ids)=>ids.map(id=>id==='a'?'u':null),
+    runTransaction:async(_,fn)=>fn({get:async()=>({data:()=>data}),update:(_,v)=>updates.push(v),delete:ref=>deleted.push(ref),set:(...args)=>sets.push(args)})});
+  vm.runInContext(section('function roomCourts(','function orderedCourts(')+section('function saveCourts(','// Notes are for hosts only')
+    +section('async function changeActiveSeats(','async function finish('),ctx);
+  const clear=(index,id)=>({seat:{court:'x',index,match:'m',id},player:null});
+  await ctx.changeActiveSeats({},[clear(0,'a')]);
+  assert.equal(updates.at(-1).courts.x.match.startedAt,123);
+  await ctx.changeActiveSeats({},[clear(0,'a'),clear(1,'b')]);
+  assert.equal(updates.at(-1).courts.x.match,null);
+  assert.deepEqual([...updates.at(-1).activePlayers],[]);
+  assert.deepEqual(deleted,['alerts/u','alerts/u']);
+  assert.deepEqual(sets,[]);
 });

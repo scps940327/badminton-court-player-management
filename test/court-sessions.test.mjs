@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { sessionLabel, fromDateInput, toDateInput, weeklyDates, boardDetails, archiveRoster, legacySessions } from '../public/sessions.mjs';
+import { sessionLabel, fromDateInput, toDateInput, weeklyDates, boardDetails, privateDetails, archiveRoster, legacySessions } from '../public/sessions.mjs';
 import { checkinReport } from '../public/checkin-export.mjs';
 
 const time = text => { const value = Date.parse(text); return { toMillis: () => value }; };
@@ -49,4 +49,10 @@ test('every local module is available offline', () => {
   const read = path => readFileSync(new URL('../public/' + path, import.meta.url), 'utf8');
   const worker = read('sw.js');
   for (const [, path] of read('app.mjs').matchAll(/from '\.(\/[^']+)'/g)) assert.ok(worker.includes("'" + path + "'"), path);
+});
+
+test('notes are archived with the roster but never copied to the details members can read', () => {
+  const roster = archiveRoster({ players: { a: '甲', b: '乙' } }, new Map(), attendanceOf, new Map([['a', { note: '晚到' }]]));
+  assert.deepEqual(roster, { a: { name: '甲', attendance: 'ready', note: '晚到' }, b: { name: '乙', attendance: 'ready' } });
+  assert.deepEqual(privateDetails(roster.a), {});
 });

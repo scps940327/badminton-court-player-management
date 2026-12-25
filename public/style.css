@@ -290,7 +290,8 @@ button.danger-button{background:#8f3929;color:#fff}
 .checkin-panel{overflow-x:auto;padding:.7rem}
 .checkin-panel table{width:100%;border-collapse:collapse}
 .checkin-panel th,.checkin-panel td{padding:.35rem .45rem;border-bottom:1px solid #eee3cb;text-align:left}
-.checkin-panel th:last-child,.checkin-panel td:last-child{text-align:center;white-space:nowrap}
+.checkin-panel th:nth-child(6),.checkin-panel td:nth-child(6){text-align:center;white-space:nowrap}
+.checkin-panel .note-input,.session-table .note-input{width:100%;min-width:10rem}
 .checkin-panel .checkin-time{white-space:nowrap}
 .checkin-panel select,.checkin-panel input[type=number]{max-width:12rem;min-width:5rem}
 

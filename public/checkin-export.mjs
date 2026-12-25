@@ -77,6 +77,7 @@ function zip(files) {
 }
 
 export function excelBlob(rows, title, exportedAt) {
+  const width = Math.max(...rows.map(row => row.length));
   if (title) rows = [[title], [exportedAt], ...rows];
   const sheet = rows.map((row, index) => '<row r="' + (index + 1) + '">' + row.map((value, column) => {
     const ref = String.fromCharCode(65 + column) + (index + 1);
@@ -87,7 +88,7 @@ export function excelBlob(rows, title, exportedAt) {
     '_rels/.rels': '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
     'xl/workbook.xml': '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="報到" sheetId="1" r:id="rId1"/></sheets></workbook>',
     'xl/_rels/workbook.xml.rels': '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
-    'xl/worksheets/sheet1.xml': '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="5" width="20" customWidth="1"/></cols><sheetData>' + sheet + '</sheetData>' + (title ? '<mergeCells count="2"><mergeCell ref="A1:E1"/><mergeCell ref="A2:E2"/></mergeCells>' : '') + '</worksheet>',
+    'xl/worksheets/sheet1.xml': '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="' + width + '" width="20" customWidth="1"/></cols><sheetData>' + sheet + '</sheetData>' + (title ? '<mergeCells count="2">' + [1, 2].map(row => `<mergeCell ref="A${row}:${String.fromCharCode(64 + width)}${row}"/>`).join('') + '</mergeCells>' : '') + '</worksheet>',
   });
 }
 

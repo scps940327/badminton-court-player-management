@@ -124,6 +124,11 @@ service cloud.firestore {
         allow write: if host();
       }
 
+      // Members can read their own memberDetails, so host notes are kept apart.
+      match /hostNotes/{player} {
+        allow read, write: if host();
+      }
+
       match /matchHistory/{matchId} {
         allow get, list: if host() || openRoom() && claimedPlayer() in resource.data.filterKeys;
         allow create, update, delete: if host()

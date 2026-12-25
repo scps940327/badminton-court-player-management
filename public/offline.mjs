@@ -229,7 +229,7 @@ export async function replacePending(key, expected, value, archive=false) {
           if (raw.historyRevision!==base[root].historyRevision) raw.historyRevision=(base[root].historyRevision||0)+1;
           const at=Date.now();
           row.room={at,value:{...row.room?.value,raw,name:raw.name||row.room?.value.name}};
-          for(const [part,collection] of [['payments','memberDetails'],['games','matchHistory']]){
+          for(const [part,collection] of [['payments','memberDetails'],['notes','hostNotes'],['games','matchHistory']]){
             row[part]={at,value:Object.fromEntries(Object.entries(work).filter(([path])=>path.startsWith(root+'/'+collection+'/')))};
           }
         }

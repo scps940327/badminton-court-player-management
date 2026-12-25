@@ -1,15 +1,15 @@
-import { createDraft, pack, unpack, syncDraft, rebaseDraft, changedPaths } from './local-room.mjs?v=101';
-import { replacePending, createMonitor, withDeadline, isNetworkError, backupScope, saveBackup, readBackup, listBackups, removeBackup, clearAccount, localTime } from './offline.mjs?v=101';
+import { createDraft, pack, unpack, syncDraft, rebaseDraft, changedPaths } from './local-room.mjs?v=102';
+import { replacePending, createMonitor, withDeadline, isNetworkError, backupScope, saveBackup, readBackup, listBackups, removeBackup, clearAccount, localTime } from './offline.mjs?v=102';
 import { parsePlayerInput } from './player-input.mjs';
 import { advanceQueue, planQueuePlacement } from './queue.mjs';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, connectAuthEmulator, onAuthStateChanged, signInAnonymously, signInWithCustomToken, signOut } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getFirestore, connectFirestoreEmulator, waitForPendingWrites, Timestamp, collection, doc, getDoc, getDocFromServer, getDocsFromServer, limit, onSnapshot, orderBy, query, where, runTransaction as firebaseTransaction, serverTimestamp as cloudTime, setDoc as firebaseSet, deleteDoc as firebaseDelete, deleteField } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
 import { firebaseConfig, useEmulators } from './config.mjs';
-import { checkinReport, csvBytes, excelBlob, downloadReport, printReport } from './checkin-export.mjs?v=100';
+import { checkinReport, csvBytes, excelBlob, downloadReport, printReport } from './checkin-export.mjs?v=101';
 import { priorityForPlayer, summarizeMatches, chooseDoubles } from './auto-pairing.mjs';
 import { listVenues, searchVenues, rememberVenue } from './venues.mjs?v=101';
-import { taipeiDay, toDateInput, fromDateInput, sessionLabel, sessionTimeLabel, sessionTimes, nextSessionTimes, sessionPlan, levelLabel, highestLevel, weeklyDates, boardDetails, privateDetails, archiveRoster, legacySessions } from './sessions.mjs?v=101';
+import { taipeiDay, toDateInput, fromDateInput, sessionLabel, sessionTimeLabel, sessionTimes, nextSessionTimes, sessionPlan, levelLabel, highestLevel, weeklyDates, boardDetails, privateDetails, archiveRoster, legacySessions } from './sessions.mjs?v=102';
 import { lineConfig } from './line-config.mjs';
 import { lineEnabled, lineCallback, isLineAccount, pendingLineSession, beginLineLogin, exchangeLineLogin, finishLineSession } from './line-login.mjs';
 
@@ -177,7 +177,7 @@ const roomId = member ? params.get('join') : params.get('host') ||
   (params.has('entry') ? null : localStorage.getItem(storageKey));
 const subscriptions = new Set();
 
-const checkinHeaders = ['球員', '付款方式', '付款金額（NT$）', '報到時間', '已報到'];
+const checkinHeaders = ['球員', '付款方式', '付款金額（NT$）', '報到時間', '已報到', '備註'];
 
 // A player deleted from the live session stays in the room and returns with the next session.
 function removedFromSession(data, id) {
@@ -199,7 +199,7 @@ function downloadCheckin(format, name, rows, heldAt) {
   const { title, filename, exportedAt } = checkinReport(name, new Date(), heldAt);
   if (format === 'pdf') printReport(title, rows, filename, exportedAt);
   else if (format === 'xlsx') downloadReport(excelBlob(rows, title, exportedAt), filename + '.xlsx');
-  else downloadReport(csvBytes([[title, '', '', '', ''], [exportedAt, '', '', '', ''], ...rows]), filename + '.csv', 'text/csv;charset=utf-8');
+  else downloadReport(csvBytes([[title, '', '', '', '', ''], [exportedAt, '', '', '', '', ''], ...rows]), filename + '.csv', 'text/csv;charset=utf-8');
 }
 
 let backupUser, backupKey, offlineTimer, recoveryGeneration = 0;
@@ -288,7 +288,7 @@ async function openOffline() {
     if (key!==backupKey) return;
     if (copy?.room?.value.raw || copy?.pending) {
       const root = 'rooms/'+roomId;
-      const base = {[root]:copy.room?.value.raw,...copy.payments?.value,...copy.games?.value,...copy.bindings?.value};
+      const base = {[root]:copy.room?.value.raw,...copy.payments?.value,...copy.notes?.value,...copy.games?.value,...copy.bindings?.value};
       const initial = copy.pending?.value || {root,base,work:base,count:0};
       localBoard = createDraft({initial,Timestamp,
         persist:async(next,id)=>{
@@ -301,7 +301,7 @@ async function openOffline() {
       if (!hostMounted) hostView(doc(store,root),backupUser,true);
       else refreshLocal();
       connection.draft(initial.count,false);
-      if (!copy.games || !copy.payments) toast('本機排點已啟用，部分報到或今日紀錄尚未備份，請核對資料。','error');
+      if (!copy.games || !copy.payments || !copy.notes) toast('本機排點已啟用，部分報到或今日紀錄尚未備份，請核對資料。','error');
       else toast('已切換為本機排點。團員通知暫停，請用同一台裝置操作。');
       return;
     }
@@ -343,6 +343,7 @@ async function readCloud(draft) {
   const cloud={[draft.root]:pack(data)};
   const session=data?.session?.id;
   for (const snapshot of await Promise.all([getDocsFromServer(collection(room,'memberDetails')),
+    getDocsFromServer(collection(room,'hostNotes')),
     ...(session ? [getDocsFromServer(query(collection(room,'matchHistory'),where('session','==',session)))] : [])]))
     Object.assign(cloud,docsByPath(snapshot));
   const others=changedPaths(draft).filter(path=>path.startsWith(draft.root+'/matchHistory/') && !cloud[path]);
@@ -414,7 +415,7 @@ function observeConnection(snapshot) {
 
 function backupRoom(data, id) {
   const courts = orderedCourts(roomCourts(data)).map(([, court]) => ({
-    label: court.label, disabled: !!court.disabled,
+    label: court.label,
     start: court.match?.startedAt?.toMillis() || null,
     names: (court.match?.teams || [null,null,null,null]).map(pid => data.players[pid] || ''),
   }));
@@ -469,7 +470,7 @@ async function showBackup() {
     const clocks = [];
     for (const court of [...data.courts,...(data.queues || [])]) {
       const queued = !Object.hasOwn(court,'start');
-      const clock = element('small',queued ? '預排' : court.disabled ? '已停用' : court.names.some(Boolean) ? '排點中' : '空場');
+      const clock = element('small',queued ? '預排' : court.names.some(Boolean) ? '排點中' : '空場');
       if (court.start) clocks.push([clock,court.start]);
       const card = element('section','',element('h3',court.label),clock);
       card.className = 'court-card ' + (queued ? 'queued-court' : 'live-court');
@@ -1148,6 +1149,21 @@ function saveCourts(tx, room, courts, settings = {}) {
   tx.update(room, { ...settings, courts, activePlayers, match: null });
 }
 
+// Notes are for hosts only. Members can read their own memberDetails, so notes live in hostNotes.
+function noteInput(name, save) {
+  const input = element('input');
+  input.type = 'text';
+  input.maxLength = 200;
+  input.className = 'note-input';
+  input.setAttribute('aria-label', name + '備註');
+  input.onkeydown = event => {
+    // Enter also confirms a Chinese input method candidate.
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) input.blur();
+  };
+  input.onchange = () => perform(input, () => save(input.value.trim()));
+  return input;
+}
+
 function paymentChoices(value, onChange) {
   let selected = value || '';
   const group = element('div');
@@ -1261,7 +1277,7 @@ async function publish(room, queueId, ids) {
   return runTransaction(store, async tx => {
     const current = (await tx.get(room)).data();
     const courts = roomCourts(current);
-    const targetId = orderedCourts(courts).find(([, court]) => !court.match && !court.disabled)?.[0];
+    const targetId = orderedCourts(courts).find(([, court]) => !court.match)?.[0];
     const court = courts[targetId];
     const stillPlaying = ids.filter(id => id && playing(courts, id));
     if (stillPlaying.length) {
@@ -1272,7 +1288,7 @@ async function publish(room, queueId, ids) {
       throw new Error('預排已變更，請確認名單後再上場。');
     }
     if (!current.open) throw new Error('請先開團。');
-    if (!court || court.match || court.disabled) throw new Error('目前沒有空場，已保留這組排點。');
+    if (!court || court.match) throw new Error('目前沒有空場，已保留這組排點。');
     if (new Set(ids).size !== 4 || ids.some(id => !Object.hasOwn(current.players, id))) {
       throw new Error('請選擇四位不同的球員。');
     }
@@ -1429,7 +1445,7 @@ async function changeActiveSeats(room, edits, expectedPartner, placement) {
     const changes = new Map();
     for (const { seat, player } of edits) {
       const court = courts[seat.court];
-      if (!court || court.disabled || (court.match?.matchId || null) !== (seat.match || null)
+      if (!court || (court.match?.matchId || null) !== (seat.match || null)
           || (court.match?.teams[seat.index] || null) !== (seat.id || null)) {
         throw new Error('場上球員已變更，請重新點選。');
       }
@@ -1463,6 +1479,11 @@ async function changeActiveSeats(room, edits, expectedPartner, placement) {
       if (!newRecipients.has(uid)) tx.delete(doc(room, 'alerts', uid));
     }
     for (const { id, court, lineup, filledNow, notified, recipients } of prepared) {
+      // Removing the last player cancels the match, so the timer resets and nothing is recorded.
+      if (!lineup.some(Boolean)) {
+        next[id] = { ...court, match: null };
+        continue;
+      }
       const match = {
         matchId: court.match?.matchId || crypto.randomUUID(),
         startedAt: court.match?.startedAt ?? (lineup.every(Boolean) ? serverTimestamp() : null),
@@ -1791,7 +1812,8 @@ async function prepareSessions(room) {
 async function startSession(room, id) {
   requireSessionNetwork();
   const target = doc(room, 'sessions', id);
-  const stale = (await bounded(getDocsFromServer(collection(room, 'memberDetails')))).docs.map(entry => entry.id);
+  const [stale, staleNotes] = (await bounded(Promise.all(['memberDetails', 'hostNotes']
+    .map(name => getDocsFromServer(collection(room, name)))))).map(snapshot => snapshot.docs.map(entry => entry.id));
   await runTransaction(store, async tx => {
     const [data, session] = (await Promise.all([tx.get(room), tx.get(target)])).map(entry => entry.data());
     if (!data.sessionsReady) throw new Error('正在整理舊紀錄，請稍後再試。');
@@ -1812,6 +1834,11 @@ async function startSession(room, id) {
       if (Object.keys(saved).length) tx.set(doc(room, 'memberDetails', player), saved);
       else tx.delete(doc(room, 'memberDetails', player));
     }
+    for (const player of new Set([...staleNotes, ...Object.keys(roster).filter(id => roster[id].note)])) {
+      const note = Object.hasOwn(data.players, player) && roster[player]?.note;
+      if (note) tx.set(doc(room, 'hostNotes', player), { note });
+      else tx.delete(doc(room, 'hostNotes', player));
+    }
     tx.update(target, { status: 'live', openedAt });
   });
 }
@@ -1824,18 +1851,21 @@ async function endSession(room, id) {
     if (Object.values(roomCourts(data)).some(court => court.match)) throw new Error('請先結束場上的對戰。');
     const target = doc(room, 'sessions', id);
     const previous = (await tx.get(target)).data();
-    const entries = await Promise.all(Object.keys(data.players).map(player => tx.get(doc(room, 'memberDetails', player))));
-    const details = new Map(entries.filter(entry => entry.exists()).map(entry => [entry.id, entry.data()]));
+    const [details, notes] = await Promise.all(['memberDetails', 'hostNotes'].map(async name => {
+      const entries = await Promise.all(Object.keys(data.players).map(player => tx.get(doc(room, name, player))));
+      return new Map(entries.filter(entry => entry.exists()).map(entry => [entry.id, entry.data()]));
+    }));
     // Replaces the archived roster as a whole, so values cleared after reopening stay cleared.
     tx.set(target, {
       ...previous, status: 'ended', endedAt: serverTimestamp(), order: orderedCheckin(data),
-      roster: archiveRoster({ ...data, players: sessionPlayers(data) }, details, attendanceOf),
+      roster: archiveRoster({ ...data, players: sessionPlayers(data) }, details, attendanceOf, notes),
     });
     tx.update(room, {
       session: null, open: false, stats: {}, playerDetails: boardDetails(data),
       queueDrafts: emptyQueues(data), activePlayers: [], historyCounts: {},
     });
     for (const player of details.keys()) tx.delete(doc(room, 'memberDetails', player));
+    for (const player of notes.keys()) tx.delete(doc(room, 'hostNotes', player));
   });
 }
 
@@ -1916,7 +1946,7 @@ function sessionManager(room, getRoom, settle) {
     requireSessionNetwork();
     const today = taipeiDay(Date.now()) === taipeiDay(item.startsAt.toMillis());
     if (item.status === 'ended') {
-      if (!confirm('要重新開啟 ' + nameOf(item) + ' 嗎？會恢復當時的報到與繳費資料。')) return;
+      if (!confirm('要重新開啟 ' + nameOf(item) + ' 嗎？會恢復當時的報到、繳費與備註。')) return;
     } else if (!today && !confirm(nameOf(item) + ' 不是今天的場次，確定要現在開團嗎？')) return;
     await settle();
     await startSession(room, item.id);
@@ -1926,7 +1956,7 @@ function sessionManager(room, getRoom, settle) {
 
   async function finishSession(item) {
     requireSessionNetwork();
-    if (!confirm('要結束 ' + nameOf(item) + ' 嗎？報到、繳費與對戰紀錄會存檔，排點板會清空。')) return;
+    if (!confirm('要結束 ' + nameOf(item) + ' 嗎？報到、繳費、備註與對戰紀錄會存檔，排點板會清空。')) return;
     await settle();
     await endSession(room, item.id);
     toast('已結束並存檔。');
@@ -1955,12 +1985,12 @@ function sessionManager(room, getRoom, settle) {
     const ids = [...known, ...rest].sort((a, b) => attended(b) - attended(a));
     const played = new Map();
 
-    async function savePayment(id, key, value) {
+    async function saveEntry(id, key, value) {
       requireSessionNetwork();
       const target = doc(room, 'sessions', item.id);
       await runTransaction(store, async tx => {
         const latest = (await tx.get(target)).data();
-        if (latest?.status !== 'ended') throw new Error('這個場次已重新開啟，請到「報到」登記繳費。');
+        if (latest?.status !== 'ended') throw new Error('這個場次已重新開啟，請到「報到」登記。');
         tx.update(target, { ['roster.' + id + '.' + key]: value });
       });
       roster[id][key] = value;
@@ -1969,7 +1999,7 @@ function sessionManager(room, getRoom, settle) {
     const body = element('tbody', '', ...ids.map(id => {
       const entry = roster[id];
       const method = paymentChoices(entry.paymentMethod, (control, value) => perform(control, async () => {
-        try { await savePayment(id, 'paymentMethod', value); }
+        try { await saveEntry(id, 'paymentMethod', value); }
         finally { method.setValue(entry.paymentMethod); }
       }));
       for (const option of method.options) option.input.setAttribute('aria-label', entry.name + '付款方式 ' + option.method);
@@ -1983,18 +2013,23 @@ function sessionManager(room, getRoom, settle) {
         const value = amount.value === '' ? null : Number(amount.value);
         try {
           if (value !== null && (!Number.isSafeInteger(value) || value < 0)) throw new Error('請輸入非負整數的付款金額。');
-          await savePayment(id, 'paymentAmount', value);
+          await saveEntry(id, 'paymentAmount', value);
         } finally { amount.value = entry.paymentAmount ?? ''; }
       });
+      const note = noteInput(entry.name, async value => {
+        try { await saveEntry(id, 'note', value || null); }
+        finally { note.value = entry.note ?? ''; }
+      });
+      note.value = entry.note ?? '';
       const label = element('th', entry.name);
       label.scope = 'row';
       const count = element('td', '0');
       played.set(id, count);
       return element('tr', '', label, element('td', attended(id) ? '已報到' : '未報到'),
         element('td', entry.checkedInAt ? historyDate.format(entry.checkedInAt.toDate()) : '—'), count,
-        element('td', '', method.group), element('td', '', amount));
+        element('td', '', method.group), element('td', '', amount), element('td', '', note));
     }));
-    const headings = ['球員', '報到', '報到時間', '場數', '付款方式', '金額（NT$）'].map(label => {
+    const headings = ['球員', '報到', '報到時間', '場數', '付款方式', '金額（NT$）', '備註'].map(label => {
       const heading = element('th', label);
       heading.scope = 'col';
       return heading;
@@ -2005,7 +2040,7 @@ function sessionManager(room, getRoom, settle) {
       button('匯出 ' + label, () => downloadCheckin(format, roomName(room.id, getRoom()), [checkinHeaders, ...ids.map(id => {
         const entry = roster[id];
         return [entry.name, entry.paymentMethod || '', entry.paymentAmount ?? '',
-          entry.checkedInAt ? historyDate.format(entry.checkedInAt.toDate()) : '', attended(id) ? '已報到' : '未報到'];
+          entry.checkedInAt ? historyDate.format(entry.checkedInAt.toDate()) : '', attended(id) ? '已報到' : '未報到', entry.note || ''];
       })], item.startsAt.toDate()), true)));
     exports.className = 'checkin-export-options';
     const history = matchHistory(room, () => getRoom().players, records => {
@@ -3046,7 +3081,7 @@ function hostView(room, user, delegated) {
     const paid = ids.filter(id => checkinDetails.get(id)?.paymentAmount || checkinDetails.get(id)?.paymentMethod)
       .map(id => current.players[id]);
     if (!confirm('要從本場刪除 ' + ids.length + ' 位球員嗎？\n' + names.join('、')
-        + '\n\n本場的報到與繳費紀錄會一起刪除，無法復原。對戰紀錄會保留，下一場開團時球員會回到未報到。'
+        + '\n\n本場的報到、繳費與備註會一起刪除，無法復原。對戰紀錄會保留，下一場開團時球員會回到未報到。'
         + (paid.length ? '\n\n⚠️ 已登記繳費：' + paid.join('、') : ''))) return;
     boardBusy = true;
     try {
@@ -3067,6 +3102,7 @@ function hostView(room, user, delegated) {
           playerDetails[id] = { ...details, attendance: 'removed' };
           delete stats[id];
           tx.delete(doc(room, 'memberDetails', id));
+          tx.delete(doc(room, 'hostNotes', id));
         }
         tx.update(room, { playerDetails, stats,
           partners: Object.fromEntries(Object.entries(data.partners || {})
@@ -3300,9 +3336,7 @@ function hostView(room, user, delegated) {
 
     if (queued && !allQueueIds(current).includes(courtId)) throw new Error('預排場地已移除。');
     const court = queued ? null : roomCourts(current)[courtId];
-    if (!queued && (!court || court.disabled)) {
-      throw new Error('此場地已停用，請先在場地設定開放排點。');
-    }
+    if (!queued && !court) throw new Error('場地已移除。');
     const lineup = [...(court?.match?.teams || drafts[courtId] || [null, null, null, null])];
     const assigned = [player];
     if (partner) {
@@ -3366,10 +3400,6 @@ function hostView(room, user, delegated) {
     name.maxLength = 24;
     name.value = actual.label;
     const fields = [field('場地編號', name)];
-    const enabled = element('input');
-    enabled.type = 'checkbox';
-    enabled.checked = !actual?.disabled;
-    if (!actual.match) fields.push(field('開放排點', enabled));
     courtDialog.replaceChildren(dialogHeading('場地設定', courtDialog),
       form('儲存', fields, async () => {
         const label = name.value.trim();
@@ -3385,8 +3415,7 @@ function hostView(room, user, delegated) {
           const alerts = latest.match && latest.label !== label
             ? await Promise.all(latest.match.recipients.filter(Boolean).map(uid => tx.get(doc(room, 'alerts', uid))))
             : [];
-          const disabled = latest.match || actual.match ? Boolean(latest.disabled) : !enabled.checked;
-          saveCourts(tx, room, { ...courts, [id]: { ...latest, label, disabled } });
+          saveCourts(tx, room, { ...courts, [id]: { ...latest, label } });
           for (const alert of alerts) {
             if (alert.data()?.matchId === latest.match.matchId) tx.update(alert.ref, { court: label });
           }
@@ -3546,7 +3575,6 @@ function hostView(room, user, delegated) {
     if (!automatic) header.append(remove);
     header.className = 'court-card-heading';
     card.append(header);
-    if (court.disabled) card.append(element('small', '已停用'));
     const gear = queued ? null : iconButton('⚙️', '場地設定', () => editCourt(id));
     card.className = 'court-card ' + (queued ? 'queued-court' : 'live-court');
     if (automatic) { card.classList.add('auto-queue-court'); card.dataset.queued = 'automatic'; }
@@ -3646,7 +3674,7 @@ function hostView(room, user, delegated) {
       const target = button(position, () => player ? choosePlayer(seat) : assign(id, index, queued), true);
       target.className = 'lineup-slot';
       const selected = picks.length === 1 ? playerState(picks[0].id) : null;
-      target.dataset.ready = String(!player && !court.disabled &&
+      target.dataset.ready = String(!player &&
         Boolean(selected && (!selected.unavailable || queued && selected.onCourt)));
       if (player) {
         const state = playerState(player);
@@ -3680,16 +3708,18 @@ function hostView(room, user, delegated) {
   }
 
   const checkinDetails = new Map();
+  const checkinNotes = new Map();
   const checkinRows = new Map();
   let stopCheckin;
   let checkinLoaded = false;
+  let notesLoaded = false;
   function exportCheckin(format) {
-    if (!current || !checkinLoaded) throw new Error('報到資料載入中，請稍後再試。');
+    if (!current || !checkinLoaded || !notesLoaded) throw new Error('報到資料載入中，請稍後再試。');
     const rows = [checkinHeaders, ...orderedCheckin(current).map(id => {
       const details = checkinDetails.get(id);
       return [current.players[id], details?.paymentMethod || '', details?.paymentAmount ?? '',
         details?.checkedInAt ? historyDate.format(details.checkedInAt.toDate()) : '',
-        attendanceOf(current, id) === 'absent' ? '未報到' : '已報到'];
+        attendanceOf(current, id) === 'absent' ? '未報到' : '已報到', checkinNotes.get(id) || ''];
     })];
     downloadCheckin(format, roomName(room.id, current), rows, current.session?.startsAt.toDate());
     exportDialog.close();
@@ -3701,6 +3731,18 @@ function hostView(room, user, delegated) {
       const data = (await tx.get(room)).data();
       if (!session || data.session?.id !== session) throw new Error('場次已變更，請重新登記繳費。');
       tx.set(doc(room, 'memberDetails', id), fields, { merge: true });
+    });
+  }
+
+  async function saveNote(id, note) {
+    const session = current.session?.id;
+    await runTransaction(store, async tx => {
+      const data = (await tx.get(room)).data();
+      if (!session || data.session?.id !== session) throw new Error('場次已變更，請重新填寫備註。');
+      if (!Object.hasOwn(data.players, id) || removedFromSession(data, id)) throw new Error('球員名單已更新，請重新確認。');
+      const target = doc(room, 'hostNotes', id);
+      if (note) tx.set(target, { note });
+      else tx.delete(target);
     });
   }
 
@@ -3795,6 +3837,15 @@ function hostView(room, user, delegated) {
         }
         renderCheckin();
       },toastError,{includeMetadataChanges:true});
+      listen(collection(room, 'hostNotes'), snapshot => {
+        checkinNotes.clear();
+        for (const entry of snapshot.docs) checkinNotes.set(entry.id, entry.data().note);
+        notesLoaded = true;
+        if (!snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) {
+          rememberPart('notes',docsByPath(snapshot));
+        }
+        renderCheckin();
+      },toastError,{includeMetadataChanges:true});
       renderCheckin();
     }
     if (showCheckin) renderCheckin();
@@ -3857,18 +3908,25 @@ function hostView(room, user, delegated) {
             renderCheckin();
           }
         });
+        const note = noteInput(name, async value => {
+          try {
+            await saveNote(id, value);
+          } finally {
+            renderCheckin();
+          }
+        });
         const checkedInTime = element('td');
         checkedInTime.className = 'checkin-time';
         const handle = element('button', '☰');
         handle.type = 'button';
         handle.className = 'checkin-drag-handle';
         handle.title = '拖曳排序，亦可使用上下方向鍵';
-        const row = element('tr', '', element('td', '', handle), label, element('td', '', method.group), element('td', '', amount), checkedInTime, element('td', '', checked));
+        const row = element('tr', '', element('td', '', handle), label, element('td', '', method.group), element('td', '', amount), checkedInTime, element('td', '', checked), element('td', '', note));
         row.dataset.player = id;
         dragCheckin(handle, row, id);
-        checkinRows.set(id, { row, label, method, amount, checkedInTime, checked, handle });
+        checkinRows.set(id, { row, label, method, amount, checkedInTime, checked, note, handle });
       }
-      const { row, label, method, amount, checkedInTime, checked, handle } = checkinRows.get(id);
+      const { row, label, method, amount, checkedInTime, checked, note, handle } = checkinRows.get(id);
       label.textContent = name;
       handle.setAttribute('aria-label', '調整 ' + name + ' 的排序');
       for (const option of method.options) {
@@ -3876,9 +3934,11 @@ function hostView(room, user, delegated) {
       }
       amount.setAttribute('aria-label', name + '付款金額');
       checked.setAttribute('aria-label', name + '已報到');
+      note.setAttribute('aria-label', name + '備註');
       const details = checkinDetails.get(id);
       method.setValue(details?.paymentMethod);
       if (document.activeElement !== amount) amount.value = details?.paymentAmount ?? '';
+      if (document.activeElement !== note) note.value = checkinNotes.get(id) ?? '';
       checked.checked = attendanceOf(current, id) !== 'absent';
       checkedInTime.textContent = details?.checkedInAt ? historyDate.format(details.checkedInAt.toDate()) : '—';
       if (body.children[index] !== row) body.insertBefore(row, body.children[index] || null);
@@ -4116,9 +4176,9 @@ function memberView(room, user) {
 
   function liveBoard() {
     const courts = orderedCourts(roomCourts(roomData));
-    const active = courts.map(([, { label, match, disabled }]) =>
+    const active = courts.map(([, { label, match }]) =>
       matchCard(label, match?.teams || [null, null, null, null],
-        disabled ? '已停用' : !match?.teams.some(Boolean) ? '空場' : !match.startedAt ? '排點中' : '進行中'));
+        !match?.teams.some(Boolean) ? '空場' : !match.startedAt ? '排點中' : '進行中'));
     if (!player) return [matchSection('目前上場', active, '目前沒有場地。')];
     const queue = allQueueIds(roomData).map(key => {
       const teams = roomData.queueDrafts?.[key];

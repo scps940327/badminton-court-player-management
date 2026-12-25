@@ -39,7 +39,7 @@ export async function cleanExpiredRoom(db, now = Date.now()) {
     }
   }
   let remains = false;
-  for (const collection of ['hosts', 'claims', 'slots', 'alerts', 'memberDetails', 'matchHistory', 'sessions']) {
+  for (const collection of ['hosts', 'claims', 'slots', 'alerts', 'memberDetails', 'hostNotes', 'matchHistory', 'sessions']) {
     const page = await db.list(`rooms/${id}/${collection}`, 100);
     const docs = page.documents || [];
     const writes = docs.map(entry => deleteDocument(entry.name));

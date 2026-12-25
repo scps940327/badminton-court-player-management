@@ -19,6 +19,8 @@ function equal(a,b) {
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a)!==Array.isArray(b)) return false;
   return Object.keys(a).length===Object.keys(b).length && Object.keys(a).every(k=>Object.hasOwn(b,k)&&equal(a[k],b[k]));
 }
+// Collections a host can edit offline. Hosts alone read hostNotes.
+const editable = ['memberDetails','hostNotes','matchHistory'];
 export function createDraft({initial, Timestamp, persist, changed}) {
   let draft = initial, tail = Promise.resolve(), locked = false;
   function run(work) {
@@ -29,7 +31,7 @@ export function createDraft({initial, Timestamp, persist, changed}) {
       function write(ref, value) {
         const path = ref.path;
         if (path.startsWith(draft.root+'/alerts/')) return;
-        if (path!==draft.root && (!path.startsWith(draft.root+'/') || !['memberDetails','matchHistory'].includes(path.split('/')[2])))
+        if (path!==draft.root && (!path.startsWith(draft.root+'/') || !editable.includes(path.split('/')[2])))
           throw new Error('這項操作需要網路。');
         touched.add(path);
         if (value === undefined) delete docs[path];
@@ -67,7 +69,7 @@ export function changedPaths({base,work,root}) {
   return [...new Set([...Object.keys(base),...Object.keys(work)])].filter(p=>p!==root&&!equal(base[p],work[p]));
 }
 // Put a conflicting draft on top of the cloud version it replaces, so syncDraft can commit it.
-// The local version wins. Payments and matches that only the cloud has are kept, except for
+// The local version wins. Payments, notes and matches that only the cloud has are kept, except for
 // players missing from the local roster and matches still running on the local board.
 export function rebaseDraft(draft, cloud) {
   const {root} = draft, local = draft.work[root], remote = cloud[root];
@@ -80,7 +82,7 @@ export function rebaseDraft(draft, cloud) {
     if (path===root) continue;
     const [,,collection,id] = path.split('/');
     const mine = draft.work[path];
-    if (collection==='memberDetails' && !Object.hasOwn(local.players,id)) continue;
+    if (['memberDetails','hostNotes'].includes(collection) && !Object.hasOwn(local.players,id)) continue;
     if (mine) {
       work[path] = mine;
       // Bindings and unedited matches of other sessions were not read again.
@@ -113,7 +115,7 @@ export async function syncDraft(tx, draft, reference, Timestamp, now, removed) {
   if (!cloud || !equal(strip(cloud),strip(base[root]))) conflict();
   const paths = changedPaths(draft);
   for (const path of paths) {
-    if (!path.startsWith(root+'/') || !['memberDetails','matchHistory'].includes(path.split('/')[2])) conflict();
+    if (!path.startsWith(root+'/') || !editable.includes(path.split('/')[2])) conflict();
     if (!equal(pack((await tx.get(reference(path))).data()),base[path])) conflict();
   }
   const changes = Object.fromEntries(Object.entries(work[root]).filter(([k,v])=>!equal(base[root][k],v)));

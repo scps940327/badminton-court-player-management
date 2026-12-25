@@ -83,9 +83,10 @@ export function privateDetails(entry) {
   return result;
 }
 
-export function archiveRoster(data, details, attendanceOf) {
+export function archiveRoster(data, details, attendanceOf, notes = new Map()) {
   return Object.fromEntries(Object.entries(data.players).map(([id, name]) =>
-    [id, { name, attendance: attendanceOf(data, id), ...privateDetails(details.get(id)) }]));
+    [id, { name, attendance: attendanceOf(data, id), ...privateDetails(details.get(id)),
+      ...(notes.get(id)?.note ? { note: notes.get(id).note } : {}) }]));
 }
 
 // Rooms used before sessions existed: one ended session per Taipei date. Only the latest

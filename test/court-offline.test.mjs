@@ -68,3 +68,11 @@ test('connection status and role-specific backup keys',()=>{
   assert.equal(connectionState({online:true,verified:true,pending:1}),'syncing');
   assert.equal(connectionState({online:true,verified:true,pending:0}),'synced');
 });
+test('host notes can be edited offline and sync with the board',async()=>{
+  const note=ref(root+'/hostNotes/a');
+  const a=make();
+  await a.run(tx=>tx.set(note,{note:'自備球'}));
+  const db=structuredClone(base);
+  await cloud(a.value,db);
+  assert.deepEqual(db[note.path],{note:'自備球'});
+});
