@@ -1,4 +1,4 @@
-import { lineConfig } from './line-config.mjs';
+import { lineConfig } from './line-config.mjs?v=100';
 
 const stateKey = 'badminton.lineLoginState';
 const base64url = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');

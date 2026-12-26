@@ -1,5 +1,5 @@
 // Public configuration only. The Channel Secret and Google service account remain on the Worker.
-import { environment } from './config.mjs';
+import { environment } from './config.mjs?v=100';
 
 const byEnvironment = {
   production: {

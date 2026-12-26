@@ -5,13 +5,13 @@ import { advanceQueue, planQueuePlacement } from './queue.mjs';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, connectAuthEmulator, onAuthStateChanged, signInAnonymously, signInWithCustomToken, signOut } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getFirestore, connectFirestoreEmulator, waitForPendingWrites, Timestamp, collection, doc, getDoc, getDocFromServer, getDocsFromServer, limit, onSnapshot, orderBy, query, where, runTransaction as firebaseTransaction, serverTimestamp as cloudTime, setDoc as firebaseSet, deleteDoc as firebaseDelete, deleteField } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
-import { firebaseConfig, useEmulators } from './config.mjs';
+import { firebaseConfig, useEmulators } from './config.mjs?v=100';
 import { checkinReport, csvBytes, excelBlob, downloadReport, printReport } from './checkin-export.mjs?v=101';
 import { priorityForPlayer, summarizeMatches, chooseDoubles } from './auto-pairing.mjs';
 import { listVenues, searchVenues, rememberVenue } from './venues.mjs?v=101';
 import { taipeiDay, toDateInput, fromDateInput, sessionLabel, sessionTimeLabel, sessionTimes, nextSessionTimes, sessionPlan, levelLabel, highestLevel, weeklyDates, boardDetails, privateDetails, archiveRoster, legacySessions } from './sessions.mjs?v=102';
-import { lineConfig } from './line-config.mjs';
-import { lineEnabled, lineCallback, isLineAccount, pendingLineSession, beginLineLogin, exchangeLineLogin, finishLineSession } from './line-login.mjs';
+import { lineConfig } from './line-config.mjs?v=100';
+import { lineEnabled, lineCallback, isLineAccount, pendingLineSession, beginLineLogin, exchangeLineLogin, finishLineSession } from './line-login.mjs?v=100';
 
 const lineSession = pendingLineSession();
 const member = new URL(location.href).searchParams.has('join');
